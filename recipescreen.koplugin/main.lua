@@ -1,0 +1,1091 @@
+--[[
+Recipe screen: keeps recipes on this reader, with scaling, unit conversion, categories, tags and favorites.
+The way in is one mail address that is only for recipes: a recipe page shared to it appears here by itself, marked New.
+Phones on the home WiFi, USB and Notion are other ways in, and sit in Settings.
+A photo of a recipe works too, when there is a key for Google's Gemini, which turns it into text.
+Reading and cooking work with WiFi off, and the list never waits for WiFi.
+
+What the reader opens to the home network, and only while Receive recipes is on screen, is in recipescreen_receive.lua.
+
+Opening at start-up and keeping the reader awake follow the approach of Lardo
+(https://github.com/ArturZurawski/lardo.koplugin, MIT, copyright 2026 az).
+]]
+
+local ButtonDialog = require("ui/widget/buttondialog")
+local ConfirmBox = require("ui/widget/confirmbox")
+local DataStorage = require("datastorage")
+local Device = require("device")
+local ImageViewer = require("ui/widget/imageviewer")
+local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local LuaSettings = require("luasettings")
+local Menu = require("ui/widget/menu")
+local NetworkMgr = require("ui/network/manager")
+local PluginShare = require("pluginshare")
+local QRWidget = require("ui/widget/qrwidget")
+local RenderImage = require("ui/renderimage")
+local TextViewer = require("ui/widget/textviewer")
+local Trapper = require("ui/trapper")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local ffiutil = require("ffi/util")
+local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
+local mail = require("recipescreen_mail")
+local net = require("recipescreen_net")
+local photo = require("recipescreen_photo")
+local receive = require("recipescreen_receive")
+local recipe = require("recipescreen_recipe")
+local Screen = Device.screen
+
+local SAVED_LINKS = "20031bb6-65a2-8194-a6bb-000b5ee8a3a9"
+local ID = "recipescreen"
+local SCALES = { 0.5, 1, 1.5, 2, 3 }
+local UNITS = { orig = { "As written", "metric" }, metric = { "Metric", "weight" }, weight = { "Grams", "orig" } }
+local AWAKE_SECONDS = 240
+local PORT = 8765
+local RECEIVE_SECONDS = 600 -- Receive recipes closes after this long without a visitor
+local MAX_WAITING = 50
+local CHECK_EVERY = 300 -- seconds between checks that nobody asked for
+local CHECK_LIMIT = 300 -- a check, or the reading of one photo, that takes longer is stopped
+local WIFI_WAIT = 60 -- KOReader allows 45 seconds for this
+
+pcall(function() require("ui/plugin/insert_menu").add(ID) end)
+
+-- One store for the file browser's and the reader's copy of this plugin.
+-- ponytail: every recipe sits in one file that is read at start. Split it per recipe past a few hundred.
+local store
+local opened_at_start = false
+
+local RecipeScreen = WidgetContainer:extend{ name = ID, is_doc_only = false }
+
+function RecipeScreen:init()
+    self.folder = DataStorage:getFullDataDir()
+    self.photos = self.folder .. "/recipe-photos"
+    store = store or LuaSettings:open(DataStorage:getSettingsDir() .. "/recipescreen.lua")
+    self.items = store:readSetting("items", {})
+    self.senders = store:readSetting("senders", {}) -- address to true (accepted) or false (refused)
+    self.mail_seen = store:readSetting("mail_seen", {})
+    self.asks = store:readSetting("asks", {})
+    self.removed = store:readSetting("removed", {}) -- Notion links deleted here, so an import leaves them out
+    if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
+    if not opened_at_start and not self.document and G_reader_settings:readSetting("start_with") == ID then
+        opened_at_start = true
+        UIManager:nextTick(function()
+            local ok, err = pcall(function() self:showList() end)
+            if not ok then logger.err("Recipe screen: could not open at start:", err) end
+        end)
+    end
+end
+
+function RecipeScreen:addToMainMenu(menu_items)
+    menu_items[ID] = { text = "Recipes", callback = function() self:showList() end }
+    local start = menu_items.start_with
+    if start and start.sub_item_table then
+        table.insert(start.sub_item_table, {
+            text = "recipes",
+            radio = true,
+            checked_func = function() return G_reader_settings:readSetting("start_with") == ID end,
+            callback = function() G_reader_settings:saveSetting("start_with", ID) end,
+        })
+    end
+end
+
+local function save()
+    store:flush()
+end
+
+local function say(text)
+    UIManager:show(InfoMessage:new{ text = text })
+end
+
+---- the list ---------------------------------------------------------------
+
+function RecipeScreen:names(kind)
+    local seen, out = {}, {}
+    for _, item in pairs(self.items) do
+        if kind == "tag" then
+            for tag in pairs(item.tags) do seen[tag] = true end
+        elseif item.category then
+            seen[item.category] = true
+        end
+    end
+    for name in pairs(seen) do
+        if name ~= "Food" then out[#out + 1] = name end
+    end
+    table.sort(out)
+    return out
+end
+
+function RecipeScreen:rows()
+    local rows, f = {}, self.filter or {}
+    for id, item in pairs(self.items) do
+        if (not f.favorite or item.favorite) and (not f.tag or item.tags[f.tag]) and (not f.category or item.category == f.category) then
+            rows[#rows + 1] = {
+                text = (item.favorite and "★ " or "") .. item.title,
+                mandatory = item.pending and "Photo, not read yet" or not item.recipe and "Couldn't read this one" or item.confirmed and item.category or not item.confirmed and "New" or nil,
+                -- New ones come first, the latest on top.
+                order = item.confirmed and "1" .. item.title:lower() or ("0%012d"):format(1e11 - (item.at or 0)),
+                callback = function() self:open(id) end,
+            }
+        end
+    end
+    table.sort(rows, function(a, b) return a.order < b.order end)
+    if #rows == 0 then
+        local settings = self:mailSettings()
+        rows[1] = { text = next(self.items) and "Nothing here. Tap the menu at the top left to show everything."
+            or settings and "No recipes yet. Email a recipe link to " .. settings.address
+            or "No recipes yet. Tap the menu at the top left, then Settings." }
+    end
+    for i, address in ipairs(self.asks) do
+        table.insert(rows, i, { text = "Accept recipes from " .. address .. "?", mandatory = "Yes or No", callback = function() self:answer(address) end })
+    end
+    return rows
+end
+
+function RecipeScreen:showList()
+    if self.list then UIManager:close(self.list) end
+    self.list = Menu:new{
+        title = "Recipes" .. (self.filter and ": " .. self.filter.name or ""),
+        item_table = self:rows(),
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        is_borderless = true,
+        is_popout = false,
+        covers_fullscreen = true,
+        items_per_page = 10,
+        title_bar_left_icon = "appbar.menu",
+        onLeftButtonTap = function() self:showMenu() end,
+        -- Menu calls close_callback after every tap on a row too, so the closing is caught here.
+        onCloseAllMenus = function(menu)
+            UIManager:close(menu)
+            self.list = nil
+            return true
+        end,
+    }
+    UIManager:show(self.list)
+    self:check()
+end
+
+function RecipeScreen:refreshList(from_top)
+    if self.list then
+        self.list:switchItemTable("Recipes" .. (self.filter and ": " .. self.filter.name or ""), self:rows(), from_top and 1 or -1)
+    end
+end
+
+function RecipeScreen:choose(title, choices)
+    local dialog
+    local buttons = {}
+    for _, c in ipairs(choices) do
+        buttons[#buttons + 1] = { { text = c[1], callback = function()
+            UIManager:close(dialog)
+            c[2]()
+        end } }
+    end
+    dialog = ButtonDialog:new{ title = title, title_align = "center", buttons = buttons }
+    UIManager:show(dialog)
+end
+
+function RecipeScreen:showMenu()
+    self:choose("Recipes", {
+        { "Show only...", function() self:chooseFilter() end },
+        { "Check for new recipes", function() self:check(true) end },
+        { "Rename a tag or category", function() self:chooseRename() end },
+        { "Settings", function() self:showSettings() end },
+    })
+end
+
+function RecipeScreen:showSettings()
+    local at_start = G_reader_settings:readSetting("start_with") == ID
+    self:choose("Settings", {
+        { "Open at start: " .. (at_start and "on" or "off"), function()
+            G_reader_settings:saveSetting("start_with", at_start and "filemanager" or ID)
+            self:showSettings()
+        end },
+        { "Who can send", function() self:showSenders() end },
+        { "Test the connection", function() self:checkConnection() end },
+        { "Back up", function() self:backUp() end },
+        { "Restore a backup", function() self:restore() end },
+        { "Receive from a phone on this WiFi", function() self:receive() end },
+        { "Add from USB", function() self:addFromUSB() end },
+        { "Import from Notion", function() self:import() end },
+    })
+end
+
+function RecipeScreen:chooseFilter()
+    local function pick(filter)
+        return function()
+            self.filter = filter
+            self:refreshList(true)
+        end
+    end
+    local choices = { { "Everything", pick(nil) }, { "★ Favorites", pick({ name = "favorites", favorite = true }) } }
+    for _, c in ipairs(self:names("category")) do choices[#choices + 1] = { "Category: " .. c, pick({ name = c, category = c }) } end
+    for _, t in ipairs(self:names("tag")) do choices[#choices + 1] = { "Tag: " .. t, pick({ name = t, tag = t }) } end
+    self:choose("Show only", choices)
+end
+
+-- Every recipe that has the old name gets the new one.
+function RecipeScreen:rename(kind, old, new)
+    for _, item in pairs(self.items) do
+        if kind == "tag" and item.tags[old] then
+            item.tags[old] = nil
+            item.tags[new] = true
+        elseif kind == "category" and item.category == old then
+            item.category = new
+        end
+    end
+    if self.filter and self.filter[kind] == old then self.filter = { name = new, [kind] = new } end
+    save()
+    self:refreshList()
+end
+
+function RecipeScreen:chooseRename()
+    local choices = {}
+    for _, kind in ipairs({ "category", "tag" }) do
+        local names = self:names(kind)
+        for _, old in ipairs(names) do
+            choices[#choices + 1] = { (kind == "tag" and "Tag: " or "Category: ") .. old, function()
+                self:ask("Rename " .. old, old, function(new)
+                    if new == old then return end
+                    local function go() self:rename(kind, old, new) end
+                    for _, name in ipairs(names) do
+                        if name == new then
+                            UIManager:show(ConfirmBox:new{
+                                text = "There already is a " .. kind .. " called " .. new .. ". Put both together? They can't be taken apart again.",
+                                ok_text = "Put together",
+                                ok_callback = go,
+                            })
+                            return
+                        end
+                    end
+                    go()
+                end, old)
+            end }
+        end
+    end
+    if #choices == 0 then
+        say("There are no tags or categories yet. Open a recipe and tap Labels to add one.")
+        return
+    end
+    self:choose("Rename on every recipe", choices)
+end
+
+---- one recipe -------------------------------------------------------------
+
+function RecipeScreen:close()
+    if self.viewer then
+        UIManager:close(self.viewer)
+        self.viewer = nil
+    end
+    self:keepAwake(false)
+end
+
+function RecipeScreen:open(id, scale, units)
+    local item = self.items[id]
+    if not item.recipe then
+        self:close()
+        local choices = { { "Remove", function() self:remove(id) end } }
+        if item.url or item.photos then table.insert(choices, 1, { "Try again", function() self:tryAgain(id) end }) end
+        if item.photos then table.insert(choices, 1, { "Show the photo", function() self:showPhotos(id) end }) end
+        self:choose((item.pending and "This photo hasn't been read yet" or "Couldn't read this one") .. "\n\n" .. item.title .. "\n" .. (item.url or "") .. (item.sender and "\nFrom " .. item.sender or "")
+            .. "\n\n" .. (item.problem or ""), choices)
+        return
+    end
+    scale, units = scale or 1, units or store:readSetting("units") or "orig"
+    self:close()
+    local function again(s, u) return function() self:open(id, s, u) end end
+    local buttons
+    if item.confirmed then
+        local at = 2
+        for i, s in ipairs(SCALES) do if s == scale then at = i end end
+        buttons = {
+            {
+                { text = "Less", enabled = at > 1, callback = again(SCALES[at - 1], units) },
+                { text = recipe.pretty(scale) .. "x", callback = again(1, units) },
+                { text = "More", enabled = at < #SCALES, callback = again(SCALES[at + 1], units) },
+                { text = UNITS[units][1], callback = function()
+                    store:saveSetting("units", UNITS[units][2])
+                    save()
+                    self:open(id, scale, UNITS[units][2])
+                end },
+            },
+            {
+                { text = item.favorite and "★ Favorite" or "☆ Favorite", callback = function()
+                    item.favorite = not item.favorite
+                    save()
+                    self:open(id, scale, units)
+                end },
+                { text = "Labels", callback = function() self:editLabels(id, scale, units) end },
+                { text = "Fix", callback = function() self:edit(id) end },
+                { text = "Close", callback = function() self:closeToList() end },
+            },
+        }
+    else
+        buttons = { {
+            { text = "Remove", callback = function() self:remove(id) end },
+            { text = "Fix", callback = function() self:edit(id) end },
+            { text = "Keep", callback = function()
+                item.confirmed, item.other = true, nil
+                save()
+                self:open(id)
+            end },
+        } }
+        if item.other then
+            table.insert(buttons, 1, { { text = item.clipped and "Use web page" or "Use Notion text", callback = function()
+                item.recipe, item.other = item.other, item.recipe
+                item.clipped = not item.clipped
+                save()
+                self:open(id)
+            end } })
+        end
+    end
+    if item.photos then buttons[#buttons + 1] = { { text = "Show the photo", callback = function() self:showPhotos(id) end } } end
+    local text = recipe.render(item.recipe, scale, units)
+    if not item.confirmed then
+        text = (item.sender and "From " .. item.sender .. "\n" or "")
+            .. (item.clipped and "This is the text saved in Notion" .. (item.problem and ", because the web page didn't work: " .. item.problem or ".") .. "\n" or "")
+            .. (item.photos and "Read from a photo. Check every amount against it.\n" or "")
+            .. (item.photos and recipe.toText(item.recipe):find("[?]", 1, true) and "[?] marks what could not be read.\n" or "")
+            .. (item.some and "The mail had more photos than can be read at once, so some are missing here.\n" or "")
+            .. (item.others and "The photo shows more than one recipe. Only one was read.\n" or "")
+            .. (#item.recipe.ingredients == 0 and "I found no ingredient list.\n" or "") .. "\n" .. text
+    end
+    self.viewer = TextViewer:new{
+        title = item.title,
+        title_multilines = true,
+        text = text,
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        buttons_table = buttons,
+        close_callback = function()
+            self.viewer = nil -- TextViewer has closed itself
+            self:closeToList()
+        end,
+    }
+    UIManager:show(self.viewer)
+    self:keepAwake(true)
+end
+
+function RecipeScreen:closeToList()
+    self:close()
+    self:refreshList()
+end
+
+-- With `old`, that is the text to change.
+function RecipeScreen:ask(title, hint, done, old)
+    local dialog
+    dialog = InputDialog:new{
+        title = title,
+        input_hint = hint,
+        input = old,
+        buttons = { {
+            { text = "Cancel", id = "close", callback = function() UIManager:close(dialog) end },
+            { text = old and "Rename" or "Add", is_enter_default = true, callback = function()
+                local name = dialog:getInputText():match("^%s*(.-)%s*$")
+                UIManager:close(dialog)
+                if name ~= "" then done(name) end
+            end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function RecipeScreen:editLabels(id, scale, units)
+    local item = self.items[id]
+    local function setCategory(name)
+        item.category = name
+        save()
+        self:open(id, scale, units)
+    end
+    local function setTag(name, on)
+        item.tags[name] = on or nil
+        save()
+        self:open(id, scale, units)
+    end
+    local choices = {
+        { "New category", function() self:ask("New category", "Dinner", setCategory) end },
+        { "New tag", function() self:ask("New tag", "Quick", function(name) setTag(name, true) end) end },
+    }
+    for _, c in ipairs(self:names("category")) do
+        choices[#choices + 1] = { (c == item.category and "✓ " or "") .. "Category: " .. c, function() setCategory(c) end }
+    end
+    for _, t in ipairs(self:names("tag")) do
+        choices[#choices + 1] = { (item.tags[t] and "✓ " or "") .. "Tag: " .. t, function() setTag(t, not item.tags[t]) end }
+    end
+    choices[#choices + 1] = { "Remove this recipe", function() self:askRemove(id) end }
+    self:choose(item.title, choices)
+end
+
+function RecipeScreen:remove(id)
+    if self.items[id].from_notion then self.removed[id] = true end
+    for _, name in ipairs(self.items[id].photos or {}) do os.remove(self.photos .. "/" .. name) end
+    self.items[id] = nil
+    save()
+    self:closeToList()
+end
+
+-- A kept recipe may have been fixed and labeled, so it isn't lost to one tap.
+function RecipeScreen:askRemove(id)
+    UIManager:show(ConfirmBox:new{
+        text = "Remove " .. self.items[id].title .. " from this reader?",
+        ok_text = "Remove",
+        ok_callback = function() self:remove(id) end,
+    })
+end
+
+-- Upright, whatever way the phone was held. One photo is in memory at a time, and it can be zoomed to check an amount.
+function RecipeScreen:showPhotos(id)
+    local images = { image_disposable = true }
+    for _, name in ipairs(self.items[id].photos) do
+        local path = self.photos .. "/" .. name
+        local f = not name:match("%.heic$") and io.open(path, "rb")
+        if f then
+            local degrees = photo.turn(f:read(64 * 1024) or "")
+            f:close()
+            images[#images + 1] = function()
+                local image = RenderImage:renderImageFile(path) or RenderImage:renderCheckerboard(Screen:getWidth(), Screen:getHeight(), Screen.bb:getType())
+                if degrees == 0 then return image end
+                local turned = image:rotatedCopy(degrees)
+                image:free()
+                return turned
+            end
+        end
+    end
+    if #images == 0 then
+        say("This reader can't show this kind of photo. You can see it in the recipes mailbox.")
+        return
+    end
+    UIManager:show(ImageViewer:new{ image = images, title_text = self.items[id].title, fullscreen = true })
+end
+
+function RecipeScreen:tryAgain(id)
+    if self.items[id].photos then
+        self.items[id].pending = true
+        save()
+        self:refreshList()
+        self:stopCheck()
+        self:check(true)
+        return
+    end
+    self:online(function()
+        local item = self.items[id]
+        Trapper:info("Reading the page...")
+        local found, problem = net.recipe(item.url)
+        if found and #found.ingredients > 0 then
+            item.recipe, item.problem = found, nil
+            if found.title ~= "" then item.title = found.title end
+        else
+            item.problem = problem or "the page lists no ingredients"
+        end
+        save()
+        self:refreshList()
+        return item.recipe and item.title .. " is ready to look at." or "Still couldn't read it: " .. item.problem
+    end)
+end
+
+function RecipeScreen:edit(id)
+    local item = self.items[id]
+    self:close()
+    local dialog
+    dialog = InputDialog:new{
+        title = "Fix the recipe",
+        input = recipe.toText(item.recipe),
+        fullscreen = true,
+        allow_newline = true,
+        add_nav_bar = true,
+        buttons = { {
+            { text = "Cancel", id = "close", callback = function()
+                UIManager:close(dialog)
+                self:open(id)
+            end },
+            { text = "Done", callback = function()
+                local time = item.recipe.time
+                item.recipe = recipe.fromText(dialog:getInputText())
+                item.recipe.time = time
+                if item.recipe.title ~= "" then item.title = item.recipe.title end
+                save()
+                UIManager:close(dialog)
+                self:open(id)
+            end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+-- KOReader's own auto-suspend stops for the flag; the fake key press also resets the Kindle's own timer.
+function RecipeScreen:keepAwake(on)
+    if self.awake_task then UIManager:unschedule(self.awake_task) end
+    if on ~= (self.awake or false) then
+        self.awake = on
+        PluginShare.pause_auto_suspend = on
+    end
+    if not on then return end
+    self.awake_task = self.awake_task or function()
+        pcall(function() UIManager.event_hook:execute("InputEvent") end)
+        UIManager:scheduleIn(AWAKE_SECONDS, self.awake_task)
+    end
+    UIManager:scheduleIn(AWAKE_SECONDS, self.awake_task)
+end
+
+function RecipeScreen:onSuspend()
+    self:stopReceiving()
+    self:stopCheck()
+    if self.awake_task then UIManager:unschedule(self.awake_task) end
+end
+
+function RecipeScreen:onResume()
+    if self.viewer then self:keepAwake(true) end
+    if self.list then self:check() end
+end
+
+function RecipeScreen:onCloseWidget()
+    self:stopReceiving()
+    self:stopCheck()
+    self:keepAwake(false)
+end
+
+---- mail -------------------------------------------------------------------
+
+function RecipeScreen:mailSettings()
+    local f = io.open(self.folder .. "/recipe-mail.txt")
+    if not f then return nil, "There is no mail address yet. Put it in this file:\n" .. self.folder .. "/recipe-mail.txt" end
+    local settings, err = mail.settings(f:read("*a"))
+    f:close()
+    return settings, err
+end
+
+--- Looks for new mail in a process of its own, so the list and an open recipe stay usable.
+-- Nobody has to ask for it: it runs when the list opens and when the reader wakes. `asked` is for the menu item, which says how it went.
+function RecipeScreen:check(asked)
+    local settings, err = self:mailSettings()
+    if not settings then
+        if asked then say(err) end
+        return
+    end
+    if self.checking then return end
+    if not asked and os.time() - (self.checked_at or 0) < CHECK_EVERY then return end
+    self.checking = { asked = asked, since = os.time(), tried = {} }
+    if asked then UIManager:show(InfoMessage:new{ text = "Checking for new recipes...", timeout = 2 }) end
+    if not NetworkMgr:isConnected() then
+        self.checking.wifi = true -- ours to turn off again
+        NetworkMgr:restoreWifiAsync()
+    end
+    if lfs.attributes(self.photos, "mode") ~= "directory" then lfs.mkdir(self.photos) end
+    self:waitForWiFi(settings)
+end
+
+function RecipeScreen:every(seconds, step)
+    self.check_task = step
+    UIManager:scheduleIn(seconds, step)
+end
+
+function RecipeScreen:waitForWiFi(settings)
+    if NetworkMgr:isConnected() then
+        self:run(function() return mail.check(settings, self.mail_seen, self.senders, self.photos) end, function(found) self:gotMail(found) end)
+    elseif os.time() - self.checking.since > WIFI_WAIT then
+        self:gotMail({ err = "There is no WiFi." })
+    else
+        self:every(1, function() self:waitForWiFi(settings) end)
+    end
+end
+
+-- Runs one piece of a check in its own process. `done` gets the table that `work` returned, or {err}.
+function RecipeScreen:run(work, done)
+    local c = self.checking
+    local pid, fd = ffiutil.runInSubProcess(function(_, out)
+        local ok, found, err = pcall(work)
+        ffiutil.writeToFD(out, net.encode(ok and found or { err = tostring(ok and err or found) }), true)
+    end, true)
+    if not pid then return done({ err = tostring(fd) }) end
+    c.pid, c.fd, c.since = pid, fd, os.time()
+    self:waitFor(done)
+end
+
+function RecipeScreen:waitFor(done)
+    local c = self.checking
+    if ffiutil.getNonBlockingReadSize(c.fd) ~= 0 or ffiutil.isSubProcessDone(c.pid) then
+        local ok, found = pcall(net.decode, ffiutil.readAllFromFD(c.fd))
+        c.fd = nil
+        self:reap()
+        done(ok and type(found) == "table" and found or { err = "The check stopped early." })
+    elseif os.time() - c.since > CHECK_LIMIT then
+        self:reap()
+        done({ err = "The check took too long." })
+    else
+        self:every(1, function() self:waitFor(done) end)
+    end
+end
+
+-- Ends the process of the check, if there is one, and collects what is left of it.
+function RecipeScreen:reap()
+    local pid, fd = self.checking.pid, self.checking.fd
+    self.checking.pid, self.checking.fd = nil, nil
+    if not pid then return end
+    if fd then
+        ffiutil.terminateSubProcess(pid)
+        ffiutil.readAllFromFD(fd)
+    end
+    local function collect()
+        if not ffiutil.isSubProcessDone(pid) then UIManager:scheduleIn(5, collect) end
+    end
+    collect()
+end
+
+-- Stops the check, and turns WiFi off if the check turned it on.
+function RecipeScreen:stopCheck()
+    local c = self.checking
+    if not c then return end
+    if self.check_task then UIManager:unschedule(self.check_task) end
+    self:reap()
+    self.checking = nil
+    if c.wifi and not self.receiver then NetworkMgr:turnOffWifi() end
+end
+
+function RecipeScreen:gotMail(found)
+    local c = self.checking
+    if found.err then
+        self:stopCheck()
+        logger.warn("Recipe screen: mail check:", found.err)
+        self.mail_problem = found.err
+        if c.asked then say("Couldn't check for new recipes.\n\n" .. found.err) end
+        return
+    end
+    self.checked_at, self.mail_problem = os.time(), nil
+    local count = 0
+    for i, item in ipairs(found.items) do
+        local known = false
+        for _, have in pairs(self.items) do known = known or item.url ~= nil and have.url == item.url end
+        if not known and not self.items[item.id] then
+            item.tags, item.at = {}, os.time() - i -- they arrive newest first
+            self.items[item.id] = item
+            count = count + 1
+        end
+    end
+    for _, id in ipairs(found.seen) do self.mail_seen[id] = true end
+    c.changed = count > 0 or table.concat(self.asks, " ") ~= table.concat(found.ask, " ")
+    self.asks = found.ask
+    store:saveSetting("asks", self.asks)
+    save()
+    if c.changed and not self.viewer then self:refreshList() end
+    self:readPhotos()
+end
+
+-- Reads the photos that wait for it, one recipe at a time. What can't be read now waits for the next check.
+function RecipeScreen:readPhotos()
+    local c, item = self.checking, nil
+    for id, i in pairs(self.items) do
+        if i.pending and not c.tried[id] and (not item or i.at > item.at) then item = i end
+    end
+    local key = self:key("gemini-key.txt")
+    if item and not key then
+        for _, i in pairs(self.items) do
+            if i.pending then i.problem = "Reading photos needs a Gemini key in this file:\n" .. self.folder .. "/gemini-key.txt" end
+        end
+        save()
+    end
+    if not item or not key then
+        self:stopCheck()
+        if c.asked and c.problem then say("There is a photo that I couldn't read yet.\n\n" .. c.problem .. "\n\nThe next check tries again.")
+        elseif c.asked and not c.changed then say("No new recipes.") end
+        return
+    end
+    c.tried[item.id] = true
+    local paths = {}
+    for i, name in ipairs(item.photos) do paths[i] = self.photos .. "/" .. name end
+    self:run(function() return photo.read(paths, key) end, function(found)
+        if self.items[item.id] == item then
+            item.problem = found.why or found.err
+            item.pending = (found.later or found.err) and true or nil
+            if found.recipe then
+                item.recipe, item.others = found.recipe, found.others or nil
+                if found.recipe.title ~= "" then item.title = found.recipe.title end
+            end
+            c.changed, c.problem = true, item.pending and item.problem or nil
+            save()
+            if not self.viewer then self:refreshList() end
+        end
+        if found.later then c.tried = setmetatable({}, { __index = function() return true end }) end -- the others would fare no better
+        self:readPhotos()
+    end)
+end
+
+function RecipeScreen:answer(address)
+    local function set(yes)
+        return function()
+            self.senders[address] = yes
+            for i = #self.asks, 1, -1 do
+                if self.asks[i] == address then table.remove(self.asks, i) end
+            end
+            save()
+            self:refreshList()
+            if yes then
+                self:stopCheck()
+                self:check(true)
+            end
+        end
+    end
+    self:choose("Accept recipes from this address from now on?\n\n" .. address, { { "Yes", set(true) }, { "No", set(false) } })
+end
+
+function RecipeScreen:showSenders()
+    local names, choices = {}, {}
+    for address in pairs(self.senders) do names[#names + 1] = address end
+    table.sort(names)
+    for _, address in ipairs(names) do
+        choices[#choices + 1] = { (self.senders[address] and "✓ " or "✗ ") .. address, function()
+            self.senders[address] = not self.senders[address]
+            save()
+            self:showSenders()
+        end }
+    end
+    choices[#choices + 1] = { "Done", function() end }
+    self:choose(#names > 0 and "Tap an address to accept or refuse it" or "Nobody has sent a recipe yet. You're asked here the first time someone does.", choices)
+end
+
+---- other ways in ----------------------------------------------------------
+
+-- Adds a recipe that is new on this reader.
+function RecipeScreen:add(id, found, more)
+    local item = { id = id, title = found.title ~= "" and found.title or "Recipe with no name", tags = {}, recipe = found, at = os.time() }
+    for k, v in pairs(more or {}) do item[k] = v end
+    self.items[id] = item
+end
+
+-- Turns WiFi on the way KOReader is set up to, and hands it back afterwards.
+function RecipeScreen:online(work)
+    NetworkMgr:runWhenConnected(function()
+        Trapper:wrap(function()
+            local ok, answer = pcall(work)
+            Trapper:clear()
+            if not ok then logger.err("Recipe screen:", answer) end
+            say(ok and answer or "Something went wrong:\n" .. tostring(answer))
+            NetworkMgr:afterWifiAction()
+        end)
+    end)
+end
+
+--- What a phone sent. Returns whether it worked, and a message for the sender.
+function RecipeScreen:received(url, text)
+    url, text = url:match("https?://%S+") or url:match("^%s*(.-)%s*$"), text:gsub("\r\n?", "\n"):match("^%s*(.-)%s*$")
+    if url == "" and text == "" then return false, "Add a web address, or paste a recipe." end
+    local waiting = 0
+    for _, item in pairs(self.items) do
+        if url ~= "" and item.url == url and text == "" then return true, item.title .. " is already on the reader." end
+        if not item.confirmed then waiting = waiting + 1 end
+    end
+    if waiting >= MAX_WAITING then return false, "Too many recipes are waiting to be checked on the reader." end
+    local found, problem
+    if text ~= "" then
+        found = recipe.fromText(text)
+    else
+        found, problem = net.recipe(url)
+        if not found or #found.ingredients == 0 then
+            return false, "I couldn't read a recipe there: " .. (problem or "the page lists no ingredients") .. ".\n\nCopy the recipe from the page and paste it below."
+        end
+    end
+    self.got = (self.got or 0) + 1
+    self:add(("sent:%d:%d"):format(os.time(), self.got), found, { url = url ~= "" and url or nil })
+    save()
+    self:refreshList()
+    return true, found.title .. " is on the reader, with " .. #found.ingredients .. " ingredients. It is marked New there."
+end
+
+-- The Kindle's firewall blocks visitors unless told otherwise (KOReader's own web tool does the same).
+local function firewall(action)
+    if not Device:isKindle() then return end
+    os.execute(("iptables -%s INPUT -p tcp --dport %d -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT"):format(action, PORT))
+    os.execute(("iptables -%s OUTPUT -p tcp --sport %d -m conntrack --ctstate ESTABLISHED -j ACCEPT"):format(action, PORT))
+end
+
+-- A short word that stays the same, so that a phone can bookmark the page.
+local function secretWord()
+    local word = store:readSetting("word")
+    if not word then
+        local letters, f = "abcdefghjkmnpqrstuvwxyz23456789", io.open("/dev/urandom", "rb")
+        word = f:read(6):gsub(".", function(c)
+            local n = c:byte() % #letters + 1
+            return letters:sub(n, n)
+        end)
+        f:close()
+        store:saveSetting("word", word)
+        save()
+    end
+    return word
+end
+
+function RecipeScreen:receive()
+    NetworkMgr:runWhenConnected(function()
+        local host = receive.address()
+        if not host then
+            say("This reader has no address on the WiFi yet. Try again in a moment.")
+            return
+        end
+        local count = 0
+        self.receiver = receive.new{
+            host = host, port = PORT, word = secretWord(),
+            received = function(url, text)
+                self:receiveLater()
+                local ok, good, message = pcall(self.received, self, url, text)
+                if not ok then
+                    logger.err("Recipe screen:", good)
+                    return false, "Something went wrong on the reader."
+                end
+                if good then
+                    count = count + 1
+                    UIManager:nextTick(function() self:showReceiver(count) end)
+                end
+                return good, message
+            end,
+        }
+        firewall("A")
+        local ok, err = self.receiver:start()
+        if not ok then
+            self:stopReceiving()
+            say("Could not start receiving: " .. tostring(err))
+            return
+        end
+        UIManager:insertZMQ(self.receiver)
+        self:keepAwake(true)
+        self:receiveLater()
+        self:showReceiver(count)
+    end)
+end
+
+function RecipeScreen:showReceiver(count)
+    if not self.receiver then return end
+    if self.receiver_dialog then UIManager:close(self.receiver_dialog) end
+    local address = ("http://%s:%d/%s"):format(self.receiver.host, PORT, self.receiver.word)
+    local dialog = ButtonDialog:new{
+        title = "Send a recipe from your phone\n\nJoin the home WiFi, then scan this or open\n" .. address
+            .. (count > 0 and "\n\nReceived: " .. count or ""),
+        title_align = "center",
+        dismissable = false,
+        buttons = { { { text = "Stop receiving", callback = function()
+            self:stopReceiving()
+            NetworkMgr:afterWifiAction()
+        end } } },
+    }
+    local size = math.floor(math.min(Screen:getWidth(), Screen:getHeight()) * 0.5)
+    dialog:addWidget(QRWidget:new{ text = address, width = size, height = size, not_focusable = true })
+    self.receiver_dialog = dialog
+    UIManager:show(dialog)
+end
+
+-- Starts the quiet time again.
+function RecipeScreen:receiveLater()
+    self.receive_task = self.receive_task or function()
+        self:stopReceiving()
+        NetworkMgr:afterWifiAction()
+    end
+    UIManager:unschedule(self.receive_task)
+    UIManager:scheduleIn(RECEIVE_SECONDS, self.receive_task)
+end
+
+function RecipeScreen:stopReceiving()
+    if not self.receiver then return end
+    UIManager:removeZMQ(self.receiver)
+    self.receiver:stop()
+    self.receiver = nil
+    firewall("D")
+    if self.receive_task then UIManager:unschedule(self.receive_task) end
+    if self.receiver_dialog then
+        UIManager:close(self.receiver_dialog)
+        self.receiver_dialog = nil
+    end
+    self:keepAwake(self.viewer ~= nil)
+    self:refreshList()
+end
+
+-- Web pages saved on a computer and copied to koreader/recipes, for when a site can't be reached.
+function RecipeScreen:addFromUSB()
+    local folder = self.folder .. "/recipes"
+    if lfs.attributes(folder, "mode") ~= "directory" then lfs.mkdir(folder) end
+    local added, bad = 0, {}
+    for name in lfs.dir(folder) do
+        local id = "usb:" .. name
+        if name:lower():match("%.html?$") and not self.items[id] then
+            local f = io.open(folder .. "/" .. name, "rb")
+            local found = f and recipe.extract(f:read("*a"), net.decode)
+            if f then f:close() end
+            if found then
+                self:add(id, found)
+                added = added + 1
+            else
+                bad[#bad + 1] = name
+            end
+        end
+    end
+    save()
+    self:refreshList()
+    say(added .. " recipes added."
+        .. (#bad > 0 and "\n\nNo recipe data in:\n" .. table.concat(bad, "\n") or "")
+        .. (added == 0 and #bad == 0 and "\n\nSave recipe pages as .html on a computer, and copy them to:\n" .. folder or ""))
+end
+
+---- backup -----------------------------------------------------------------
+
+local BACKUP = "/recipes-backup.json"
+
+function RecipeScreen:backUp()
+    local all, count = {}, 0
+    for id, item in pairs(self.items) do
+        if item.confirmed then all[id], count = item, count + 1 end
+    end
+    if count == 0 then
+        say("There are no kept recipes to back up yet.")
+        return
+    end
+    -- Written beside the old backup first, so a full disk can't destroy it.
+    local path = self.folder .. BACKUP
+    local f, err = io.open(path .. ".new", "wb")
+    local ok = f and f:write(net.encode({ recipes = all }))
+    ok = f and f:close() and ok
+    ok = ok and os.rename(path .. ".new", path)
+    say(ok and count .. " recipes backed up to this file. Copy it to a computer over USB:\n" .. path or "The backup failed: " .. tostring(err or "could not write the file"))
+end
+
+-- A backup can come from anywhere, so only known fields of the right kind are taken from it.
+local function clean(id, from)
+    local r = type(from) == "table" and from.recipe
+    if type(id) ~= "string" or type(r) ~= "table" or type(from.title) ~= "string" then return nil end
+    local function string(v) return type(v) == "string" and v or nil end
+    local tags = {}
+    for tag in pairs(type(from.tags) == "table" and from.tags or {}) do
+        if type(tag) == "string" then tags[tag] = true end
+    end
+    return {
+        id = id, title = from.title, url = string(from.url), category = string(from.category), tags = tags,
+        favorite = from.favorite == true, confirmed = true, from_notion = from.from_notion == true or nil, sender = string(from.sender),
+        recipe = { title = string(r.title) or from.title, serves = string(r.serves) or "", time = tonumber(r.time) or 0,
+            ingredients = recipe.strings(r.ingredients), steps = recipe.strings(r.steps) },
+    }
+end
+
+function RecipeScreen:restore()
+    local path = self.folder .. BACKUP
+    local f = io.open(path, "rb")
+    local ok, data = pcall(net.decode, f and f:read("*a") or "")
+    if f then f:close() end
+    local found, count = {}, 0
+    for id, item in pairs(ok and type(data) == "table" and type(data.recipes) == "table" and data.recipes or {}) do
+        found[id] = clean(id, item)
+        if found[id] then count = count + 1 end
+    end
+    if count == 0 then
+        say((f and "There are no recipes in this file:\n" or "There is no backup here:\n") .. path)
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = "Restore " .. count .. " recipes? They replace the same recipes on this reader. Recipes that aren't in the backup stay.",
+        ok_text = "Restore",
+        ok_callback = function()
+            for id, item in pairs(found) do
+                item.photos = self.items[id] and self.items[id].photos -- not in the backup, but maybe still here
+                self.items[id], self.removed[id] = item, nil
+            end
+            save()
+            self:refreshList()
+            say(count .. " recipes restored.")
+        end,
+    })
+end
+
+---- Notion, optional -------------------------------------------------------
+
+-- The key in a text file, or nil.
+function RecipeScreen:key(file)
+    local f = io.open(self.folder .. "/" .. file)
+    if not f then return nil end
+    local key = f:read("*a"):match("[%w_%.%-]+")
+    f:close()
+    return key
+end
+
+function RecipeScreen:checkConnection()
+    self:online(function()
+        Trapper:info("Checking the connection...")
+        local host = receive.address()
+        local _, err, code = net.request("https://example.com/")
+        local out = (host and "WiFi works. This reader is at " .. host .. ".\n\n" or "This reader has no address on the WiFi.\n\n")
+            .. ((not err or code) and "Secure web pages work, so recipes can be read from web sites." or "Secure web pages don't work:\n" .. err .. "\n\nYou can still use Add from USB.")
+        local settings, missing = self:mailSettings()
+        if settings then
+            local found, why = mail.check(settings, self.mail_seen, {})
+            out = out .. "\n\n" .. (found and "Mail works: " .. settings.address or "Mail doesn't work:\n" .. why)
+        else
+            out = out .. "\n\n" .. missing
+        end
+        local gemini = self:key("gemini-key.txt")
+        if gemini then
+            local works, why = photo.test(gemini)
+            out = out .. "\n\n" .. (works and "Reading photos works." or "Reading photos doesn't work:\n" .. why)
+        else
+            out = out .. "\n\nReading photos is off, because there is no Gemini key."
+        end
+        local key = self:key("notion-key.txt")
+        if key then
+            local links, why = net.Notion.new(key, SAVED_LINKS):links()
+            out = out .. "\n\n" .. (links and "Notion works: " .. #links .. " links are tagged Food." or "Notion doesn't work: " .. why)
+        end
+        return out
+    end)
+end
+
+-- Reads the web page first, because clipped text can miss ingredients. The clipped text is the fallback.
+function RecipeScreen:read(notion, item)
+    local page
+    if item.url then page, item.problem = net.recipe(item.url) end
+    local clipped
+    if not (page and #page.ingredients > 0) then
+        local rows = notion:lines(item.id)
+        if rows and #rows > 0 then clipped = recipe.fromLines(item.title, rows) end
+    end
+    item.recipe, item.other = page or clipped, page and clipped or nil
+    item.clipped = not page and clipped ~= nil
+    if page and page.title ~= "" then item.title = page.title end
+end
+
+-- One way: it adds links that are new, and never changes a recipe that is already here, or anything in Notion.
+function RecipeScreen:importNow(notion)
+    Trapper:info("Reading Saved Links...")
+    local links, err = notion:links()
+    if not links then return "Import stopped: " .. err end
+    local unread = {}
+    for _, link in ipairs(links) do
+        if not self.items[link.id] and not self.removed[link.id] then
+            self.items[link.id] = { id = link.id, title = link.title, url = link.url, tags = link.tags, from_notion = true, at = os.time() }
+        end
+        local item = self.items[link.id]
+        if item and not item.recipe then
+            item.url = link.url
+            unread[#unread + 1] = item
+        end
+    end
+    local read, failed = 0, 0
+    for i, item in ipairs(unread) do
+        if not Trapper:info("Reading recipe " .. i .. " of " .. #unread .. "\n\n" .. item.title) then break end
+        self:read(notion, item)
+        if item.recipe then read = read + 1 else failed = failed + 1 end
+        save()
+    end
+    return #links .. " links in Notion.\n" .. read .. " new."
+        .. (failed > 0 and "\n" .. failed .. " could not be read. Tap one to see why." or "")
+end
+
+function RecipeScreen:import()
+    local key = self:key("notion-key.txt")
+    if not key then
+        say("This is optional, and needs a Notion key in this file:\n" .. self.folder .. "/notion-key.txt")
+        return
+    end
+    self:online(function()
+        local result = self:importNow(net.Notion.new(key, SAVED_LINKS))
+        self:refreshList()
+        return result
+    end)
+end
+
+return RecipeScreen
