@@ -1,7 +1,8 @@
-// A stand-in for Notion and for a recipe site, over HTTPS. Run by run.sh.
+// A stand-in for Notion, GitHub and a recipe site, over HTTPS. Run by run.sh.
 import https from 'node:https';
 import http from 'node:http';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 const [, , dir] = process.argv;
 const pageHtml = (r) => `<html><script type="application/ld+json">${JSON.stringify(r)}</script></html>`;
 const port = 8443, site = `https://localhost:${port}`;
@@ -40,6 +41,20 @@ https.createServer({ key: fs.readFileSync(`${dir}/server.key`), cert: fs.readFil
     if (pathname === '/to-router') return send(302, '', { location: 'http://127.0.0.1:8080/pancakes' });
     if (pathname === '/huge') return send(200, 'x'.repeat(7 * 1024 * 1024));
     if (pathname === '/blocked') return send(403, 'go away');
+    if (pathname === '/post') return send(200, `<html><head><title>x</title><meta property="og:title" content="A Cocktail"></head><body><article><h1>A Cocktail</h1><p>My go-to evening sipper.</p>
+      <p>In a mason jar, combine:</p><p>2 oz <a href="/x">Bourbon</a><br>½ oz Cherry syrup<br>8 oz Pineapple juice</p><p>Garnish with cherries.</p><p>Thanks for reading! Subscribe for free.</p></article></body></html>`);
+    // The add-on's repository is the folder "repo". /test/github/404 makes GitHub answer that, and /test/github/cut damages every download.
+    if (pathname.startsWith('/test/github/')) { db.github = pathname.slice(13); return send(200, 'ok'); }
+    if (pathname.startsWith('/repos/')) {
+      if (+db.github) return send(+db.github, { message: 'no' });
+      const files = fs.readdirSync(`${dir}/repo`).map((name) => {
+        const data = fs.readFileSync(`${dir}/repo/${name}`);
+        return { name, type: 'file', data, sha: createHash('sha1').update(`blob ${data.length}\0`).update(data).digest('hex') };
+      });
+      if (pathname.endsWith('/contents/recipescreen.koplugin') && searchParams.get('ref') === 'main') return send(200, [...files.map(({ data, ...f }) => f), { name: '../../evil.lua', type: 'file', sha: 'ab' }, { name: 'old', type: 'dir', sha: 'ab' }]);
+      const blob = req.headers.accept === 'application/vnd.github.raw+json' && files.find((f) => pathname.endsWith(`/git/blobs/${f.sha}`));
+      return blob ? send(200, blob.data.toString() + (db.github === 'cut' ? 'x' : '')) : send(404, { message: 'no' });
+    }
     if (pathname.startsWith('/test/gemini/')) { db.gemini = decodeURIComponent(pathname.slice(13)).split(','); db.asked = []; return send(200, 'ok'); }
     if (pathname === '/test/asked') return send(200, db.asked);
     if (pathname === '/test/hits') return send(200, String(db.hits ?? 0));

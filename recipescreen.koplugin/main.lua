@@ -15,6 +15,7 @@ local ButtonDialog = require("ui/widget/buttondialog")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local Device = require("device")
+local IconButton = require("ui/widget/iconbutton")
 local ImageViewer = require("ui/widget/imageviewer")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
@@ -24,7 +25,9 @@ local NetworkMgr = require("ui/network/manager")
 local PluginShare = require("pluginshare")
 local QRWidget = require("ui/widget/qrwidget")
 local RenderImage = require("ui/renderimage")
+local Size = require("ui/size")
 local TextViewer = require("ui/widget/textviewer")
+local TitleBar = require("ui/widget/titlebar")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -36,18 +39,22 @@ local net = require("recipescreen_net")
 local photo = require("recipescreen_photo")
 local receive = require("recipescreen_receive")
 local recipe = require("recipescreen_recipe")
+local TableView = require("recipescreen_view")
+local update = require("recipescreen_update")
 local Screen = Device.screen
 
 local SAVED_LINKS = "20031bb6-65a2-8194-a6bb-000b5ee8a3a9"
 local ID = "recipescreen"
 local SCALES = { 0.5, 1, 1.5, 2, 3 }
-local UNITS = { orig = { "As written", "metric" }, metric = { "Metric", "weight" }, weight = { "Grams", "orig" } }
+local UNITS = { orig = { "Units: as written", "metric" }, metric = { "Units: metric", "weight" }, weight = { "Units: grams", "orig" } }
 local AWAKE_SECONDS = 240
 local PORT = 8765
 local RECEIVE_SECONDS = 600 -- Receive recipes closes after this long without a visitor
 local MAX_WAITING = 50
 local CHECK_EVERY = 300 -- seconds between checks that nobody asked for
 local CHECK_LIMIT = 300 -- a check, or the reading of one photo, that takes longer is stopped
+local FILTER_ROWS = 8 -- tags and categories on one page of Show only, so that its Filter button stays in view
+local UPDATE_EVERY = 24 * 3600 -- seconds between looks for a new version that nobody asked for
 local WIFI_WAIT = 60 -- KOReader allows 45 seconds for this
 
 pcall(function() require("ui/plugin/insert_menu").add(ID) end)
@@ -101,6 +108,42 @@ end
 
 ---- the list ---------------------------------------------------------------
 
+-- The filter is nil, or { text, favorite, tags = { name = true }, categories = { name = true } }.
+-- A recipe fits when it has every chosen tag, one of the chosen categories, and every word of the search.
+function RecipeScreen:fits(item)
+    local f = self.filter
+    if not f then return true end
+    if f.favorite and not item.favorite then return false end
+    if next(f.categories) and not f.categories[item.category or ""] then return false end
+    for tag in pairs(f.tags) do if not item.tags[tag] then return false end end
+    if not f.text then return true end
+    local all = { item.title, item.category or "" }
+    for tag in pairs(item.tags) do all[#all + 1] = tag end
+    for _, line in ipairs(item.recipe and item.recipe.ingredients or {}) do all[#all + 1] = line end
+    all = table.concat(all, "\n"):lower()
+    for word in f.text:lower():gmatch("%S+") do
+        if not all:find(word, 1, true) then return false end
+    end
+    return true
+end
+
+function RecipeScreen:setFilter(f)
+    self.filter = f and (f.text or f.favorite or next(f.tags) or next(f.categories)) and f or nil
+    self:refreshList(true)
+end
+
+function RecipeScreen:title()
+    local f, parts = self.filter, {}
+    if not f then return "Recipes" end
+    for _, kind in ipairs({ "categories", "tags" }) do
+        for name in pairs(f[kind]) do parts[#parts + 1] = name end
+    end
+    table.sort(parts)
+    if f.favorite then table.insert(parts, 1, "★") end
+    if f.text then table.insert(parts, 1, "“" .. f.text .. "”") end
+    return table.concat(parts, ", ")
+end
+
 function RecipeScreen:names(kind)
     local seen, out = {}, {}
     for _, item in pairs(self.items) do
@@ -118,9 +161,9 @@ function RecipeScreen:names(kind)
 end
 
 function RecipeScreen:rows()
-    local rows, f = {}, self.filter or {}
+    local rows = {}
     for id, item in pairs(self.items) do
-        if (not f.favorite or item.favorite) and (not f.tag or item.tags[f.tag]) and (not f.category or item.category == f.category) then
+        if self:fits(item) then
             rows[#rows + 1] = {
                 text = (item.favorite and "★ " or "") .. item.title,
                 mandatory = item.pending and "Photo, not read yet" or not item.recipe and "Couldn't read this one" or item.confirmed and item.category or not item.confirmed and "New" or nil,
@@ -133,9 +176,11 @@ function RecipeScreen:rows()
     table.sort(rows, function(a, b) return a.order < b.order end)
     if #rows == 0 then
         local settings = self:mailSettings()
-        rows[1] = { text = next(self.items) and "Nothing here. Tap the menu at the top left to show everything."
-            or settings and "No recipes yet. Email a recipe link to " .. settings.address
+        rows[1] = next(self.items) and { text = "No recipe fits. Tap here to show everything.", callback = function() self:setFilter(nil) end } or { text = settings and "No recipes yet. Email a recipe link to " .. settings.address
             or "No recipes yet. Tap the menu at the top left, then Settings." }
+    end
+    if store:readSetting("update_ready") then
+        table.insert(rows, 1, { text = "An update is ready. Tap to install it.", callback = function() self:update() end })
     end
     for i, address in ipairs(self.asks) do
         table.insert(rows, i, { text = "Accept recipes from " .. address .. "?", mandatory = "Yes or No", callback = function() self:answer(address) end })
@@ -143,10 +188,37 @@ function RecipeScreen:rows()
     return rows
 end
 
+-- KOReader's title bar, with a bigger menu button and a search button beside it. Each has its own space, so a tap can't hit the wrong one.
+function RecipeScreen:titleBar()
+    local size, pad = Screen:scaleBySize(40), Screen:scaleBySize(12)
+    local bar = TitleBar:new{
+        width = Screen:getWidth(),
+        fullscreen = "true",
+        title = self:title(),
+        title_h_padding = size + 2 * pad, -- keeps a long title off the search button
+        button_padding = pad,
+        left_icon = "appbar.menu",
+        left_icon_size_ratio = 1,
+        left_icon_tap_callback = function() self:showMenu() end,
+        close_callback = function() self.list:onClose() end,
+    }
+    bar.left_button.padding_right, bar.left_button.padding_bottom = pad, pad
+    bar.left_button:update()
+    table.insert(bar, IconButton:new{
+        icon = "appbar.search",
+        width = size,
+        height = size,
+        padding = pad,
+        overlap_offset = { size + 3 * pad, 0 },
+        callback = function() self:search() end,
+    })
+    return bar
+end
+
 function RecipeScreen:showList()
     if self.list then UIManager:close(self.list) end
     self.list = Menu:new{
-        title = "Recipes" .. (self.filter and ": " .. self.filter.name or ""),
+        custom_title_bar = self:titleBar(),
         item_table = self:rows(),
         width = Screen:getWidth(),
         height = Screen:getHeight(),
@@ -154,23 +226,52 @@ function RecipeScreen:showList()
         is_popout = false,
         covers_fullscreen = true,
         items_per_page = 10,
-        title_bar_left_icon = "appbar.menu",
-        onLeftButtonTap = function() self:showMenu() end,
         -- Menu calls close_callback after every tap on a row too, so the closing is caught here.
         onCloseAllMenus = function(menu)
-            UIManager:close(menu)
-            self.list = nil
+            UIManager:show(ConfirmBox:new{
+                text = "Close Recipes?",
+                ok_text = "Close",
+                ok_callback = function()
+                    UIManager:close(menu)
+                    self.list = nil
+                end,
+            })
             return true
         end,
     }
+    self.list.custom_title_bar.show_parent = self.list
     UIManager:show(self.list)
     self:check()
 end
 
 function RecipeScreen:refreshList(from_top)
-    if self.list then
-        self.list:switchItemTable("Recipes" .. (self.filter and ": " .. self.filter.name or ""), self:rows(), from_top and 1 or -1)
+    if self.list then self.list:switchItemTable(self:title(), self:rows(), from_top and 1 or -1) end
+end
+
+-- The search bar takes the place of the title bar while someone types.
+function RecipeScreen:search()
+    local f = self.filter or { tags = {}, categories = {} }
+    local dialog
+    local function go(text)
+        UIManager:close(dialog)
+        f.text = text and text:match("%S") and text:match("^%s*(.-)%s*$") or nil
+        self:setFilter(f)
     end
+    dialog = InputDialog:new{
+        title = "Search",
+        input = f.text,
+        input_hint = "Name, ingredient or label",
+        width = Screen:getWidth() - 2 * Size.border.window,
+        is_movable = false,
+        buttons = { {
+            { text = "Cancel", id = "close", callback = function() UIManager:close(dialog) end },
+            { text = "Clear", enabled = f.text ~= nil, callback = function() go(nil) end },
+            { text = "Search", is_enter_default = true, callback = function() go(dialog:getInputText()) end },
+        } },
+    }
+    dialog[1] = dialog.dialog_frame -- without the container that centers it, it sits at the top
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
 end
 
 function RecipeScreen:choose(title, choices)
@@ -190,14 +291,15 @@ function RecipeScreen:showMenu()
     self:choose("Recipes", {
         { "Show only...", function() self:chooseFilter() end },
         { "Check for new recipes", function() self:check(true) end },
-        { "Rename a tag or category", function() self:chooseRename() end },
+        { "Labels", function() self:manageLabels() end },
+        { "Check for updates", function() self:update() end },
         { "Settings", function() self:showSettings() end },
     })
 end
 
 function RecipeScreen:showSettings()
     local at_start = G_reader_settings:readSetting("start_with") == ID
-    self:choose("Settings", {
+    local choices = {
         { "Open at start: " .. (at_start and "on" or "off"), function()
             G_reader_settings:saveSetting("start_with", at_start and "filemanager" or ID)
             self:showSettings()
@@ -209,66 +311,197 @@ function RecipeScreen:showSettings()
         { "Receive from a phone on this WiFi", function() self:receive() end },
         { "Add from USB", function() self:addFromUSB() end },
         { "Import from Notion", function() self:import() end },
-    })
+    }
+    if update.hasPrevious(self.folder) then
+        choices[#choices + 1] = { "Go back to the version before the update", function()
+            local ok, err = update.goBack(self.path, self.folder)
+            if ok then UIManager:askForRestart("The earlier version is back. It starts when KOReader restarts.") else say("Couldn't go back:\n" .. tostring(err)) end
+        end }
+    end
+    self:choose("Settings", choices)
 end
 
-function RecipeScreen:chooseFilter()
-    local function pick(filter)
-        return function()
-            self.filter = filter
-            self:refreshList(true)
+--- Asks GitHub for a new version, and installs it. Your recipes and settings are kept outside the add-on, so they stay.
+function RecipeScreen:update()
+    self:online(function()
+        Trapper:info("Checking for updates...")
+        local files, differs = update.look(self.path)
+        if not files then return "Couldn't check for updates.\n\n" .. differs end
+        if differs then
+            Trapper:info("Getting the new version...")
+            local ok, err = update.install(self.path, self.folder, files)
+            if not ok then return "The update didn't work, so nothing changed.\n\n" .. tostring(err) end
+        end
+        store:saveSetting("update_ready", false)
+        save()
+        self:refreshList()
+        if not differs then return "You have the latest version." end
+        UIManager:askForRestart("The update is in place. It starts when KOReader restarts.")
+    end)
+end
+
+-- Tags on the left, categories on the right. Nothing changes until Filter is tapped.
+function RecipeScreen:chooseFilter(f, page)
+    if not f then
+        local now = self.filter or { tags = {}, categories = {} }
+        f = { text = now.text, favorite = now.favorite, tags = {}, categories = {} }
+        for _, kind in ipairs({ "tags", "categories" }) do
+            for name in pairs(now[kind]) do f[kind][name] = true end
         end
     end
-    local choices = { { "Everything", pick(nil) }, { "★ Favorites", pick({ name = "favorites", favorite = true }) } }
-    for _, c in ipairs(self:names("category")) do choices[#choices + 1] = { "Category: " .. c, pick({ name = c, category = c }) } end
-    for _, t in ipairs(self:names("tag")) do choices[#choices + 1] = { "Tag: " .. t, pick({ name = t, tag = t }) } end
-    self:choose("Show only", choices)
+    page = page or 1
+    local dialog
+    local tags, categories = self:names("tag"), self:names("category")
+    local pages = math.max(1, math.ceil(math.max(#tags, #categories) / FILTER_ROWS))
+    local function close(after)
+        return function()
+            UIManager:close(dialog)
+            if after then after() end
+        end
+    end
+    local function box(kind, name)
+        if not name then return { text = "", enabled = false } end
+        return { text = name, checked_func = function() return f[kind][name] == true end, callback = function() f[kind][name] = not f[kind][name] or nil end }
+    end
+    local buttons = {
+        { { text = "★ Favorites", checked_func = function() return f.favorite == true end, callback = function() f.favorite = not f.favorite or nil end } },
+        { { text = #tags > 0 and "Tags" or "No tags yet", enabled = false }, { text = #categories > 0 and "Categories" or "No categories yet", enabled = false } },
+    }
+    for i = (page - 1) * FILTER_ROWS + 1, math.min(page * FILTER_ROWS, math.max(#tags, #categories)) do
+        buttons[#buttons + 1] = { box("tags", tags[i]), box("categories", categories[i]) }
+    end
+    if pages > 1 then
+        buttons[#buttons + 1] = { { text = ("More (page %d of %d)"):format(page, pages), callback = close(function() self:chooseFilter(f, page % pages + 1) end) } }
+    end
+    buttons[#buttons + 1] = {
+        { text = "Show everything", callback = close(function() self:setFilter(nil) end) },
+        { text = "Filter", callback = close(function() self:setFilter(f) end) },
+    }
+    dialog = ButtonDialog:new{ title = "Show only", title_align = "center", buttons = buttons }
+    UIManager:show(dialog)
 end
 
--- Every recipe that has the old name gets the new one.
+---- labels -----------------------------------------------------------------
+
+local KINDS = { category = "Category: ", tag = "Tag: " }
+
+local function hasLabel(item, kind, name)
+    if kind == "tag" then return item.tags[name] == true end
+    return item.category == name
+end
+
+-- A recipe has any number of tags, and one category at most.
+local function setLabel(item, kind, name, on)
+    if kind == "tag" then item.tags[name] = on or nil else item.category = on and name or nil end
+end
+
+-- Every recipe that has the old name gets the new one, or loses the label when there is no new one.
 function RecipeScreen:rename(kind, old, new)
     for _, item in pairs(self.items) do
-        if kind == "tag" and item.tags[old] then
-            item.tags[old] = nil
-            item.tags[new] = true
-        elseif kind == "category" and item.category == old then
-            item.category = new
+        if hasLabel(item, kind, old) then
+            setLabel(item, kind, old, false)
+            if new then setLabel(item, kind, new, true) end
         end
     end
-    if self.filter and self.filter[kind] == old then self.filter = { name = new, [kind] = new } end
+    local chosen = self.filter and self.filter[kind == "tag" and "tags" or "categories"]
+    if chosen and chosen[old] then
+        chosen[old] = nil
+        if new then chosen[new] = true end
+        self:setFilter(self.filter)
+    end
     save()
     self:refreshList()
 end
 
-function RecipeScreen:chooseRename()
-    local choices = {}
+function RecipeScreen:askRename(kind, old)
+    self:ask("Rename " .. old, old, function(new)
+        if new == old then return self:manageLabels() end
+        local function go()
+            self:rename(kind, old, new)
+            self:manageLabels()
+        end
+        for _, name in ipairs(self:names(kind)) do
+            if name == new then
+                UIManager:show(ConfirmBox:new{
+                    text = "There already is a " .. kind .. " called " .. new .. ". Put both together? They can't be taken apart again.",
+                    ok_text = "Put together",
+                    ok_callback = go,
+                })
+                return
+            end
+        end
+        go()
+    end, old)
+end
+
+-- All labels, with the number of recipes that have each one.
+function RecipeScreen:manageLabels()
+    local choices = {
+        { "New tag", function() self:ask("New tag", "Quick", function(name) self:tick("tag", name) end) end },
+        { "New category", function() self:ask("New category", "Dinner", function(name) self:tick("category", name) end) end },
+    }
     for _, kind in ipairs({ "category", "tag" }) do
-        local names = self:names(kind)
-        for _, old in ipairs(names) do
-            choices[#choices + 1] = { (kind == "tag" and "Tag: " or "Category: ") .. old, function()
-                self:ask("Rename " .. old, old, function(new)
-                    if new == old then return end
-                    local function go() self:rename(kind, old, new) end
-                    for _, name in ipairs(names) do
-                        if name == new then
-                            UIManager:show(ConfirmBox:new{
-                                text = "There already is a " .. kind .. " called " .. new .. ". Put both together? They can't be taken apart again.",
-                                ok_text = "Put together",
-                                ok_callback = go,
-                            })
-                            return
-                        end
-                    end
-                    go()
-                end, old)
+        for _, name in ipairs(self:names(kind)) do
+            local count = 0
+            for _, item in pairs(self.items) do if hasLabel(item, kind, name) then count = count + 1 end end
+            choices[#choices + 1] = { KINDS[kind] .. name .. " (" .. count .. ")", function()
+                self:choose(KINDS[kind] .. name, {
+                    { "Choose its recipes", function() self:tick(kind, name) end },
+                    { "Rename", function() self:askRename(kind, name) end },
+                    { "Delete", function()
+                        UIManager:show(ConfirmBox:new{
+                            text = "Delete the " .. kind .. " " .. name .. "? The " .. count .. " recipes that have it stay, without it.",
+                            ok_text = "Delete",
+                            ok_callback = function()
+                                self:rename(kind, name, nil)
+                                self:manageLabels()
+                            end,
+                        })
+                    end },
+                })
             end }
         end
     end
-    if #choices == 0 then
-        say("There are no tags or categories yet. Open a recipe and tap Labels to add one.")
-        return
+    choices[#choices + 1] = { "Done", function() end }
+    self:choose("Labels", choices)
+end
+
+--- Every recipe in one list. A tap gives it the label, or takes it away.
+function RecipeScreen:tick(kind, name)
+    local menu
+    local ids = {}
+    for id in pairs(self.items) do ids[#ids + 1] = id end
+    table.sort(ids, function(a, b) return self.items[a].title:lower() < self.items[b].title:lower() end)
+    local function rows()
+        local out = {}
+        for i, id in ipairs(ids) do
+            local item = self.items[id]
+            local other = kind == "category" and item.category ~= name and item.category or nil
+            out[i] = { text = (hasLabel(item, kind, name) and "✓ " or "    ") .. item.title, mandatory = other, callback = function()
+                setLabel(item, kind, name, not hasLabel(item, kind, name))
+                save()
+                menu:switchItemTable(nil, rows(), -1)
+            end }
+        end
+        return out
     end
-    self:choose("Rename on every recipe", choices)
+    menu = Menu:new{
+        title = KINDS[kind] .. name,
+        subtitle = "Tap every recipe that it fits. Close when done.",
+        item_table = rows(),
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        is_borderless = true,
+        is_popout = false,
+        covers_fullscreen = true,
+        items_per_page = 10,
+        onCloseAllMenus = function()
+            UIManager:close(menu)
+            self:refreshList()
+            return true
+        end,
+    }
+    UIManager:show(menu)
 end
 
 ---- one recipe -------------------------------------------------------------
@@ -295,73 +528,83 @@ function RecipeScreen:open(id, scale, units)
     scale, units = scale or 1, units or store:readSetting("units") or "orig"
     self:close()
     local function again(s, u) return function() self:open(id, s, u) end end
-    local buttons
-    if item.confirmed then
-        local at = 2
-        for i, s in ipairs(SCALES) do if s == scale then at = i end end
-        buttons = {
-            {
-                { text = "Less", enabled = at > 1, callback = again(SCALES[at - 1], units) },
-                { text = recipe.pretty(scale) .. "x", callback = again(1, units) },
-                { text = "More", enabled = at < #SCALES, callback = again(SCALES[at + 1], units) },
-                { text = UNITS[units][1], callback = function()
-                    store:saveSetting("units", UNITS[units][2])
-                    save()
-                    self:open(id, scale, UNITS[units][2])
-                end },
-            },
-            {
-                { text = item.favorite and "★ Favorite" or "☆ Favorite", callback = function()
-                    item.favorite = not item.favorite
-                    save()
-                    self:open(id, scale, units)
-                end },
-                { text = "Labels", callback = function() self:editLabels(id, scale, units) end },
-                { text = "Fix", callback = function() self:edit(id) end },
-                { text = "Close", callback = function() self:closeToList() end },
-            },
-        }
-    else
-        buttons = { {
-            { text = "Remove", callback = function() self:remove(id) end },
-            { text = "Fix", callback = function() self:edit(id) end },
-            { text = "Keep", callback = function()
-                item.confirmed, item.other = true, nil
+    local at = 2
+    for i, s in ipairs(SCALES) do if s == scale then at = i end end
+    local possible = #item.recipe.ingredients > 0 and #item.recipe.steps > 0
+    local as_table = possible and store:readSetting("as_table")
+    local buttons = {
+        {
+            { text = "−", enabled = at > 1, callback = again(SCALES[at - 1], units) },
+            { text = "Scale: " .. recipe.pretty(scale) .. "x", callback = again(1, units) },
+            { text = "+", enabled = at < #SCALES, callback = again(SCALES[at + 1], units) },
+            { text = UNITS[units][1], callback = function()
+                store:saveSetting("units", UNITS[units][2])
                 save()
-                self:open(id)
+                self:open(id, scale, UNITS[units][2])
             end },
-        } }
+        },
+        {
+            { text = as_table and "Text" or "Table", enabled = possible, callback = function()
+                store:saveSetting("as_table", not as_table)
+                save()
+                self:open(id, scale, units)
+            end },
+            { text = item.favorite and "★ Favorite" or "☆ Favorite", callback = function()
+                item.favorite = not item.favorite
+                save()
+                self:open(id, scale, units)
+            end },
+            { text = "Labels", callback = function() self:editLabels(id) end },
+            { text = "Fix", callback = function() self:edit(id) end },
+            { text = "Close", callback = function() self:closeToList() end },
+        },
+    }
+    if not item.confirmed then
         if item.other then
             table.insert(buttons, 1, { { text = item.clipped and "Use web page" or "Use Notion text", callback = function()
                 item.recipe, item.other = item.other, item.recipe
                 item.clipped = not item.clipped
                 save()
-                self:open(id)
+                self:open(id, scale, units)
             end } })
         end
+        table.insert(buttons, 1, {
+            { text = "Remove", callback = function() self:remove(id) end },
+            { text = "Keep", callback = function()
+                item.confirmed, item.other = true, nil
+                save()
+                self:open(id, scale, units)
+            end },
+        })
     end
     if item.photos then buttons[#buttons + 1] = { { text = "Show the photo", callback = function() self:showPhotos(id) end } } end
-    local text = recipe.render(item.recipe, scale, units)
+    local note = ""
     if not item.confirmed then
-        text = (item.sender and "From " .. item.sender .. "\n" or "")
+        note = (item.sender and "From " .. item.sender .. "\n" or "")
             .. (item.clipped and "This is the text saved in Notion" .. (item.problem and ", because the web page didn't work: " .. item.problem or ".") .. "\n" or "")
+            .. (item.recipe.guessed and "This page has no recipe data, so I read it from the text. Check it against the page.\n" or "")
             .. (item.photos and "Read from a photo. Check every amount against it.\n" or "")
             .. (item.photos and recipe.toText(item.recipe):find("[?]", 1, true) and "[?] marks what could not be read.\n" or "")
             .. (item.some and "The mail had more photos than can be read at once, so some are missing here.\n" or "")
             .. (item.others and "The photo shows more than one recipe. Only one was read.\n" or "")
-            .. (#item.recipe.ingredients == 0 and "I found no ingredient list.\n" or "") .. "\n" .. text
+            .. (#item.recipe.ingredients == 0 and "I found no ingredient list.\n" or "") .. "\n"
     end
-    self.viewer = TextViewer:new{
+    local function closed()
+        self.viewer = nil -- it has closed itself
+        self:closeToList()
+    end
+    if as_table then
+        local ok, view = pcall(TableView.new, TableView, { title = item.title, recipe = item.recipe, scale = scale, units = units, note = note, buttons_table = buttons, close_callback = closed })
+        if ok then self.viewer = view else logger.err("Recipe screen: no table for", item.title, view) end
+    end
+    self.viewer = self.viewer or TextViewer:new{
         title = item.title,
         title_multilines = true,
-        text = text,
+        text = note .. recipe.render(item.recipe, scale, units),
         width = Screen:getWidth(),
         height = Screen:getHeight(),
         buttons_table = buttons,
-        close_callback = function()
-            self.viewer = nil -- TextViewer has closed itself
-            self:closeToList()
-        end,
+        close_callback = closed,
     }
     UIManager:show(self.viewer)
     self:keepAwake(true)
@@ -392,29 +635,26 @@ function RecipeScreen:ask(title, hint, done, old)
     dialog:onShowKeyboard()
 end
 
-function RecipeScreen:editLabels(id, scale, units)
+-- Stays open, so that several labels take one visit.
+function RecipeScreen:editLabels(id)
     local item = self.items[id]
-    local function setCategory(name)
-        item.category = name
+    local function set(kind, name, on)
+        setLabel(item, kind, name, on)
         save()
-        self:open(id, scale, units)
-    end
-    local function setTag(name, on)
-        item.tags[name] = on or nil
-        save()
-        self:open(id, scale, units)
+        self:editLabels(id)
     end
     local choices = {
-        { "New category", function() self:ask("New category", "Dinner", setCategory) end },
-        { "New tag", function() self:ask("New tag", "Quick", function(name) setTag(name, true) end) end },
+        { "New category", function() self:ask("New category", "Dinner", function(name) set("category", name, true) end) end },
+        { "New tag", function() self:ask("New tag", "Quick", function(name) set("tag", name, true) end) end },
     }
-    for _, c in ipairs(self:names("category")) do
-        choices[#choices + 1] = { (c == item.category and "✓ " or "") .. "Category: " .. c, function() setCategory(c) end }
-    end
-    for _, t in ipairs(self:names("tag")) do
-        choices[#choices + 1] = { (item.tags[t] and "✓ " or "") .. "Tag: " .. t, function() setTag(t, not item.tags[t]) end }
+    for _, kind in ipairs({ "category", "tag" }) do
+        for _, name in ipairs(self:names(kind)) do
+            local has = hasLabel(item, kind, name)
+            choices[#choices + 1] = { (has and "✓ " or "") .. KINDS[kind] .. name, function() set(kind, name, not has) end }
+        end
     end
     choices[#choices + 1] = { "Remove this recipe", function() self:askRemove(id) end }
+    choices[#choices + 1] = { "Done", function() end }
     self:choose(item.title, choices)
 end
 
@@ -584,7 +824,15 @@ end
 
 function RecipeScreen:waitForWiFi(settings)
     if NetworkMgr:isConnected() then
-        self:run(function() return mail.check(settings, self.mail_seen, self.senders, self.photos) end, function(found) self:gotMail(found) end)
+        local look = os.time() - store:readSetting("update_looked", 0) > UPDATE_EVERY
+        self:run(function()
+            local found, err = mail.check(settings, self.mail_seen, self.senders, self.photos)
+            if found and look then
+                local files, differs = update.look(self.path)
+                if files then found.differs = differs end
+            end
+            return found, err
+        end, function(found) self:gotMail(found) end)
     elseif os.time() - self.checking.since > WIFI_WAIT then
         self:gotMail({ err = "There is no WiFi." })
     else
@@ -665,7 +913,12 @@ function RecipeScreen:gotMail(found)
         end
     end
     for _, id in ipairs(found.seen) do self.mail_seen[id] = true end
-    c.changed = count > 0 or table.concat(self.asks, " ") ~= table.concat(found.ask, " ")
+    local fresh = found.differs and not store:readSetting("update_ready")
+    if found.differs ~= nil then
+        store:saveSetting("update_looked", os.time())
+        store:saveSetting("update_ready", found.differs)
+    end
+    c.changed = count > 0 or fresh or table.concat(self.asks, " ") ~= table.concat(found.ask, " ")
     self.asks = found.ask
     store:saveSetting("asks", self.asks)
     save()
@@ -761,7 +1014,7 @@ function RecipeScreen:online(work)
             local ok, answer = pcall(work)
             Trapper:clear()
             if not ok then logger.err("Recipe screen:", answer) end
-            say(ok and answer or "Something went wrong:\n" .. tostring(answer))
+            if answer then say(ok and answer or "Something went wrong:\n" .. tostring(answer)) end
             NetworkMgr:afterWifiAction()
         end)
     end)

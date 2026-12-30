@@ -1,5 +1,5 @@
 -- Pure functions: find a recipe in a web page, scale it, convert it.
--- Ported from recipe.js of the first version; tests/parity.sh compares the two.
+-- Ported from recipe.js of the first version.
 
 local M = {}
 
@@ -502,10 +502,68 @@ function M.scaleServes(serves, scale)
     end, 1))
 end
 
+---- a recipe written as plain text ------------------------------------------
+-- Blog posts and newsletters (Substack, for one) have no recipe data. A run of lines that start with an amount gives the recipe away.
+
+local STOP = { "^thanks for reading", "^subscribe", "^share", "^leave a comment", "^comments?%f[%A]", "^discussion about", "^related", "^ready for more", "^like this", "^print", "^%d+ comments?" }
+
+-- 2 for "2 oz bourbon", 1 for "3 eggs", nil for anything else.
+local function amountLine(l)
+    l = plain(l)
+    if #l > 160 then return nil end
+    if quantity(l, 1, function(e) return unit(l, e) end) then return 2 end
+    local _, e = quantity(l, 1, function(at) return at end)
+    local word = e and l:match("^%s+%(?(%a+)", e)
+    return word and not word:lower():match("^min") and not word:lower():match("^hour") and not word:lower():match("^comment") and not word:lower():match("^like") and 1 or nil
+end
+
+--- The recipe in the visible text of a page, marked `guessed`, or nil. Someone has to check it.
+function M.guess(html)
+    local title = text(html:match("<[mM][eE][tT][aA][^>]-og:title[^>]-content=\"([^\"]*)\"") or html:match("<[tT][iI][tT][lL][eE][^>]*>([^<]*)") or "")
+    for _, tag in ipairs({ "script", "style", "noscript", "head", "nav", "footer", "button", "svg" }) do
+        local any = tag:gsub("%a", function(c) return "[" .. c .. c:upper() .. "]" end)
+        html = html:gsub("<" .. any .. "%f[%A][^>]*>.-</" .. any .. ">", " ")
+    end
+    html = html:gsub("%s+", " "):gsub("</?[hH]%d[^>]*>", "\n"):gsub("</?[tT][rR]%f[%A][^>]*>", "\n"):gsub("<[lLpP][iI]?%f[%A][^>]*>", "\n"):gsub("<[dD][iI][vV]%f[%A][^>]*>", "\n")
+    local all = lines(text(html))
+    for i, l in ipairs(all) do all[i] = l:gsub("^[%-*]%s+", ""):gsub("^•%s*", ""):gsub("^▢%s*", "") end
+    local best
+    local i = 1
+    while i <= #all do
+        local from, last, count, units, gap = i, i - 1, 0, 0, 0
+        while all[i] and gap < 2 do -- one line without an amount may sit in between, like "Salt to taste"
+            local kind = amountLine(all[i])
+            if kind then
+                last, count, gap = i, count + 1, 0
+                if kind == 2 then units = units + 1 end
+            elseif count == 0 or #all[i] > 60 then break
+            else gap = gap + 1 end
+            i = i + 1
+        end
+        if count >= 3 and units >= 2 and (not best or count > best.count) then best = { from = from, last = last, count = count } end
+        i = math.max(i, from) + (count == 0 and 1 or 0)
+    end
+    if not best then return nil end
+    local r = { title = title, serves = "", time = 0, ingredients = {}, steps = {}, guessed = true }
+    for n = best.from, best.last do r.ingredients[#r.ingredients + 1] = all[n] end
+    local before = all[best.from - 1]
+    if before and before:match(":$") and before:find(" ") and M.heading(before) ~= "ingredients" then r.steps[1] = before end
+    local start = best.last + 1
+    for n = start, math.min(#all, start + 30) do
+        if M.heading(all[n]) == "steps" then start = n + 1 break end
+    end
+    for n = start, math.min(#all, start + 40) do
+        local low = all[n]:lower()
+        for _, stop in ipairs(STOP) do if low:match(stop) then return r end end
+        if low:find("%a%a") then r.steps[#r.steps + 1] = all[n] end
+    end
+    return r
+end
+
 ---- plain text form --------------------------------------------------------
 -- Used for the text that was clipped into Notion, and for fixing a recipe by hand.
 
-local function heading(line)
+function M.heading(line)
     local l = line:lower():gsub("[^%a ]", ""):match("^%s*(.-)%s*$")
     if #l > 30 then return nil end
     if l:match("^ingredients?$") or l:match("^ingredients ") then return "ingredients" end
@@ -518,7 +576,7 @@ function M.fromLines(title, rows)
     local part = "steps"
     for _, row in ipairs(rows) do
         row = text(row)
-        local h = heading(row)
+        local h = M.heading(row)
         local serves = #r.steps == 0 and row:match("^[Ss]erves:?%s+(.+)$")
         if h then part = h
         elseif serves then r.serves = serves

@@ -10,6 +10,10 @@ Put all the pages of one recipe in one mail, and only one recipe in a mail.
 
 COOKING
 Wake the Kindle and tap a recipe. The first time, press Keep or Remove.
+- and + change the amounts. "Units: as written" switches to metric, then to grams.
+"Table" shows the recipe the way cookingforengineers.com does: ingredients on the left, and each step a box to the right
+that spans what it works on. The boxes are worked out from the words of the steps, so they can be wrong. "Text" goes back.
+A page with no recipe data, like a blog post, is read from its text. Check such a recipe against the page.
 The first mail from a new address asks once whether to accept recipes from it.
 
 SETUP, ONCE (after the Kindle is opened up and KOReader 2026.07 or newer runs)
@@ -38,8 +42,23 @@ Gemini refuses to copy some published pages. Then copy the text with Google Lens
 iPhone photos in the HEIC format can be read, but the Kindle can't show them. Mail usually sends JPEG instead.
 Up to 6 photos and about 13 MB fit in one mail.
 
-TAGS
-Open a recipe and tap Labels to add a tag or a category. "Rename a tag or category" in the menu changes it on every recipe.
+FINDING A RECIPE
+Tap the magnifying glass to search names, ingredients and labels.
+"Show only" in the menu takes several tags and categories at once. It shows recipes that have every chosen tag
+and one of the chosen categories.
+
+LABELS
+Open a recipe and tap Labels to give it tags or a category.
+"Labels" in the menu shows them all. Pick one to choose its recipes from one list, to rename it, or to delete it.
+
+UPDATES
+"Check for updates" in the menu gets the newest version from the main branch of
+https://github.com/mcarlssen/kindle-recipes and asks to restart KOReader. The repository has to be public.
+There is no version number to raise: whatever is on main is the newest version.
+Once a day, a check for new mail also looks for an update. It only adds a line to the list, and installs nothing.
+A download that is damaged or doesn't start is thrown away. Recipes and settings are kept outside the add-on, so they stay.
+The version before it stays in koreader/recipescreen-previous. Settings has a button to go back to it.
+If Recipes is missing after an update, copy that folder over USB to koreader/plugins/recipescreen.koplugin.
 
 HOW IT CHECKS
 It looks for mail when the recipe list opens and when the Kindle wakes, at most every 5 minutes.
@@ -70,6 +89,6 @@ Screen, Sleep screen, Wallpaper: leave the screen as it is, so the recipe stays 
 
 TESTS
 tests/run.sh checks the recipe rules, and runs the add-on with stand-ins for KOReader's screens,
-Gmail, Gemini, a recipe site and Notion. The real Kindle, Gmail and Gemini still have to confirm it.
+Gmail, Gemini, GitHub, a recipe site and Notion. The real Kindle, Gmail and Gemini still have to confirm it.
 Opening at start and keeping the reader awake follow the approach of Lardo
 (github.com/ArturZurawski/lardo.koplugin, MIT license, copyright 2026 az).

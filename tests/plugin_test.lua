@@ -8,6 +8,8 @@ local UIManager = { event_hook = { execute = function() end } }
 function UIManager:show(w) shown[#shown + 1] = w end
 function UIManager:close(w) for i = #shown, 1, -1 do if shown[i] == w then table.remove(shown, i) end end end
 function UIManager:nextTick(f) f() end
+local restart
+function UIManager:askForRestart(text) restart = text end
 local tasks = {}
 function UIManager:scheduleIn(seconds, f) tasks[#tasks + 1] = { seconds, f } end
 function UIManager:unschedule(f) for i = #tasks, 1, -1 do if tasks[i][2] == f then table.remove(tasks, i) end end end
@@ -27,6 +29,8 @@ local function widget(kind)
     function W:getInputText() return self.input end
     function W:onShowKeyboard() end
     function W:addWidget(w) self.added = w end
+    function W:onClose() return self:onCloseAllMenus() end
+    function W:update() end
     return W
 end
 local drawn = {}
@@ -36,28 +40,48 @@ end })
 for mod, kind in pairs({ imageviewer = "photo", buttondialog = "dialog", confirmbox = "confirm", infomessage = "info", inputdialog = "input", menu = "menu", qrwidget = "qr", textviewer = "viewer", ["container/widgetcontainer"] = "plugin" }) do
     preload("ui/widget/" .. mod, widget(kind))
 end
+preload("ui/size", { border = { window = 2 } })
+preload("ui/widget/iconbutton", widget("icon"))
+local TitleBar = widget("title bar")
+local bar = TitleBar.new
+function TitleBar:new(o) o.left_button = widget("icon"):new{} return bar(self, o) end
+preload("ui/widget/titlebar", TitleBar)
+local Table = widget("table")
+preload("recipescreen_view", Table) -- the drawing itself needs the real KOReader
 preload("ui/uimanager", UIManager)
 preload("ui/trapper", { wrap = function(_, f) f() end, info = function() return true end, clear = function() end })
 local wifi = { on = true, turned_on = 0, turned_off = 0 }
 preload("ui/network/manager", { runWhenConnected = function(_, f) f() end, afterWifiAction = function() end, isConnected = function() return wifi.on end,
     restoreWifiAsync = function() wifi.turned_on = wifi.turned_on + 1 end, turnOffWifi = function() wifi.on, wifi.turned_off = false, wifi.turned_off + 1 end })
+local run = os.execute
 -- The other process runs in place here. Its answer still goes through text, as it does over the real pipe.
 local pipe, killed
 preload("ffi/util", { runInSubProcess = function(f) pipe = "" f(1, 2) return 1, 3 end, writeToFD = function(_, s) pipe = s end, readAllFromFD = function() return pipe end,
-    getNonBlockingReadSize = function() return #pipe end, isSubProcessDone = function() return true end, terminateSubProcess = function() killed = true end })
+    getNonBlockingReadSize = function() return #pipe end, isSubProcessDone = function() return true end, terminateSubProcess = function() killed = true end,
+    purgeDir = function(path) assert(path:sub(1, #dir) == dir) run("rm -rf '" .. path .. "'") end })
+preload("ffi/sha2", { sha1 = function(s)
+    local f = io.open(dir .. "/hash", "wb") f:write(s) f:close()
+    local out = io.popen("sha1sum '" .. dir .. "/hash'")
+    return out:read("*a"):match("^%x+"), out:close()
+end })
 local shared = {}
 preload("pluginshare", shared)
 local commands = {}
 os.execute = function(c) commands[#commands + 1] = c end
-preload("device", { isKindle = function() return true end, screen = { getWidth = function() return 1072 end, getHeight = function() return 1448 end } })
+preload("device", { isKindle = function() return true end, screen = { getWidth = function() return 1072 end, getHeight = function() return 1448 end, scaleBySize = function(_, n) return n end } })
 preload("logger", { err = print, warn = print })
 preload("datastorage", { getFullDataDir = function() return dir end, getSettingsDir = function() return dir end })
-local data = {}
+local data = { update_looked = os.time() }
 preload("luasettings", { open = function()
     return { readSetting = function(_, k, d) if data[k] == nil then data[k] = d end return data[k] end, saveSetting = function(_, k, v) data[k] = v end, flush = function() end }
 end })
 local usb = { "soup.html", "note.txt", "empty.html" }
-preload("libs/libkoreader-lfs", { attributes = function() return "directory" end, dir = function() local i = 0 return function() i = i + 1 return usb[i] end end })
+preload("libs/libkoreader-lfs", { mkdir = function(path) run("mkdir '" .. path .. "'") end,
+    attributes = function(path)
+        if not path:match("%.lua$") then return "directory" end
+        local f = io.open(path) if f then f:close() end
+        return f and "file"
+    end, dir = function() local i = 0 return function() i = i + 1 return usb[i] end end })
 preload("socketutil", { set_timeout = function() return 5, 5 end, reset_timeout = function() end, table_sink = require("ltn12").sink.table, LARGE_BLOCK_TIMEOUT = 5, LARGE_TOTAL_TIMEOUT = 5 })
 preload("rapidjson", require("cjson"))
 local settings = { start_with = "recipescreen" }
@@ -75,7 +99,7 @@ local function press(label)
     end
     error("no button " .. label .. " on " .. tostring(top().title))
 end
-local function menu(label) shown[1].onLeftButtonTap() press(label) end
+local function menu(label) shown[1].custom_title_bar.left_icon_tap_callback() press(label) end
 local function settings_menu(label) menu("Settings") press(label) end
 local function dismiss() while top().kind == "info" do UIManager:close(top()) end end
 local function row(title)
@@ -115,8 +139,10 @@ end
 local receive = require("recipescreen_receive")
 receive.address = function() return "127.0.0.1" end
 net.API = site
+local update = require("recipescreen_update")
+update.API = site .. "/repos/me/x"
 local Plugin = dofile(root .. "/recipescreen.koplugin/main.lua")
-local function start() local p = setmetatable({}, { __index = Plugin }) p:init() return p end
+local function start() local p = setmetatable({ path = dir .. "/plugin" }, { __index = Plugin }) p:init() return p end
 local p = start()
 assert(#shown == 1 and shown[1].kind == "menu", "opens at start")
 local function item(title)
@@ -255,7 +281,7 @@ assert(row("Pie").mandatory == "New" and not pie.pending)
 row("Pie").callback()
 has(top().text, "Check every amount against it") has(top().text, "[?] marks what") has(top().text, "more than one recipe") has(top().text, "• [?] tsp salt")
 press("Show the photo") assert(top().kind == "photo") UIManager:close(top())
-press("Keep") press("More") press("More") has(top().text, "4 cups all-purpose flour") has(top().text, "[?] tsp salt  [left as written") press("Show the photo") UIManager:close(top()) press("Close")
+press("Keep") press("+") press("+") has(top().text, "4 cups all-purpose flour") has(top().text, "[?] tsp salt  [left as written") press("Show the photo") UIManager:close(top()) press("Close")
 local refused = 0
 for _, i in pairs(p.items) do
     if i.photos and not i.recipe then
@@ -285,20 +311,54 @@ end
 assert(photo.turn("") == 0 and photo.turn("Exif\0\0II*\0\255\255\255\255") == 0)
 for id in pairs(p.items) do p.items[id] = nil end
 
--- Renaming a tag on every recipe.
-local function r(id, tags, category) p.items[id] = { id = id, title = id, tags = tags, category = category, confirmed = true, at = 1, recipe = { title = id, serves = "", time = 0, ingredients = { "1 egg" }, steps = {} } } end
-menu("Rename a tag or category") has(top().text, "no tags or categories yet") dismiss()
+-- Labels on many recipes at once.
+local function r(id, tags, category) p.items[id] = { id = id, title = id, tags = tags, category = category, confirmed = true, at = 1, recipe = { title = id, serves = "", time = 0, ingredients = { id == "B" and "1 cup Oat milk" or "1 egg" }, steps = {} } } end
 r("A", { Quik = true, Kids = true }, "Diner") r("B", { Quik = true }, "Diner") r("C", { Fast = true }, "Lunch")
-local function rename(label, to) menu("Rename a tag or category") press(label) top().input = to press("Rename") end
-menu("Show only...") press("Tag: Quik")
-rename("Tag: Quik", "Quick")
+p:refreshList()
+local function tap(text)
+    for _, one in ipairs(top().item_table) do if one.text:sub(-#text) == text then return one.callback() end end
+    error("no row " .. text)
+end
+menu("Labels") press("New tag") top().input = "Soup" press("Add")
+assert(top().kind == "menu" and #top().item_table == 3)
+tap("A") tap("B") tap("C") tap("B") assert(top().item_table[1].text == "✓ A" and top().item_table[2].text == "    B")
+top():onClose()
+assert(p.items.A.tags.Soup and not p.items.B.tags.Soup and p.items.C.tags.Soup)
+menu("Labels") press("Category: Diner (2)") press("Choose its recipes") assert(top().item_table[3].mandatory == "Lunch") tap("C") tap("A") top():onClose()
+assert(p.items.C.category == "Diner" and p.items.A.category == nil and p.items.B.category == "Diner")
+p.items.A.category, p.items.C.category = "Diner", "Lunch"
+menu("Labels") press("Tag: Soup (2)") press("Delete") has(top().text, "The 2 recipes that have it stay") top().ok_callback() press("Done") UIManager:close(top())
+assert(not p.items.A.tags.Soup and not p.items.C.tags.Soup and p.items.A.tags.Kids)
+-- Show only takes several labels, and waits for Filter.
+local function rows() return #shown[1].item_table end
+menu("Show only...") press("Quik") press("Kids") assert(rows() == 3) press("Filter") assert(rows() == 1 and shown[1].title == "Kids, Quik", "every chosen tag")
+menu("Show only...") press("Kids") press("Quik") press("Diner") press("Lunch") press("Filter") assert(rows() == 3, "any chosen category")
+menu("Show only...") press("Lunch") press("Quik") UIManager:close(top()) assert(rows() == 3, "leaving it changes nothing")
+menu("Show only...") press("Show everything") assert(rows() == 3 and p.filter == nil and shown[1].title == "Recipes")
+for n = 1, 9 do p.items.A.tags["t" .. n] = true end
+menu("Show only...") press("More (page 1 of 2)") press("t9") press("More (page 2 of 2)") press("Filter") assert(rows() == 1)
+for n = 1, 9 do p.items.A.tags["t" .. n] = nil end
+p:setFilter(nil)
+-- Search looks at names, ingredients and labels.
+local function search(text) shown[1].custom_title_bar[1].callback() top().input = text press("Search") end
+search("  oat MILK ") assert(rows() == 1 and shown[1].item_table[1].text == "B") has(shown[1].title, "oat MILK")
+search("lunch") assert(rows() == 1) search("lunch egg") assert(rows() == 1) search("nope") has(shown[1].item_table[1].text, "No recipe fits")
+shown[1].item_table[1].callback() assert(rows() == 3 and p.filter == nil)
+search("egg") menu("Show only...") press("Diner") press("Filter") assert(rows() == 1, "a search and a filter work together")
+shown[1].custom_title_bar[1].callback() press("Clear") assert(rows() == 2) p:setFilter(nil)
+-- Renaming a label on every recipe.
+local function rename(label, to) menu("Labels") press(label) press("Rename") top().input = to press("Rename") while top() ~= shown[1] and top().kind == "dialog" do UIManager:close(top()) end end
+menu("Show only...") press("Quik") press("Filter")
+rename("Tag: Quik (2)", "Quick")
 assert(p.items.A.tags.Quick and not p.items.A.tags.Quik and p.items.A.tags.Kids and p.items.B.tags.Quick and not p.items.C.tags.Quick)
-has(shown[1].title, "Quick") assert(#shown[1].item_table == 2, "the list keeps showing that tag")
-rename("Tag: Quick", "Fast") has(top().text, "already is a tag") assert(p.items.A.tags.Quick, "asks first") top().ok_callback() UIManager:close(top())
-assert(p.items.A.tags.Fast and not p.items.A.tags.Quick and #shown[1].item_table == 3)
-rename("Category: Diner", "Dinner") assert(p.items.A.category == "Dinner" and p.items.B.category == "Dinner" and p.items.C.category == "Lunch")
-rename("Tag: Kids", "Kids") rename("Tag: Kids", "  ") assert(p.items.A.tags.Kids)
-p.filter = nil
+has(shown[1].title, "Quick") assert(rows() == 2, "the list keeps showing that tag")
+rename("Tag: Quick (2)", "Fast") has(top().text, "already is a tag") assert(p.items.A.tags.Quick, "asks first") local question = top() question.ok_callback() UIManager:close(question) UIManager:close(top())
+assert(p.items.A.tags.Fast and not p.items.A.tags.Quick and rows() == 3)
+rename("Category: Diner (2)", "Dinner") assert(p.items.A.category == "Dinner" and p.items.B.category == "Dinner" and p.items.C.category == "Lunch")
+rename("Tag: Kids (1)", "Kids") rename("Tag: Kids (1)", "  ") assert(p.items.A.tags.Kids)
+p:setFilter(nil)
+-- The X asks first.
+shown[1]:onClose() has(top().text, "Close Recipes?") UIManager:close(top()) assert(p.list and #shown == 1)
 for id in pairs(p.items) do p.items[id] = nil end
 os.remove(dir .. "/recipe-mail.txt")
 mail.PORT = 8993
@@ -371,15 +431,22 @@ assert(zmq == nil and #shown == 1 and data.word == word, "sleep stops it, and th
 assert(row("Pancakes").mandatory == "New")
 row("Pancakes").callback()
 assert(shared.pause_auto_suspend == true)
-press("Keep") press("More") press("More") has(top().text, "Serves 8") has(top().text, "4 cups all-purpose flour")
-press("As written") press("Metric") has(top().text, "480 g all-purpose flour") press("Grams")
+press("+") press("+") has(top().text, "Serves 8") has(top().text, "4 cups all-purpose flour")
+press("Units: as written") press("Units: metric") has(top().text, "480 g all-purpose flour") press("Keep") has(top().text, "480 g all-purpose flour") press("Units: grams")
+-- As a table, which stays on for the next recipe.
+press("Table") assert(top().kind == "table" and top().scale == 2 and top().recipe.title == "Pancakes") press("+") assert(top().kind == "table" and top().scale == 3)
+press("Scale: 3x") press("Text") assert(top().kind == "viewer")
 -- Favorite, category and tags.
 press("☆ Favorite") press("Labels") press("New category") top().input = " Breakfast " press("Add")
-press("Labels") press("New tag") top().input = "Kids" press("Add")
-press("Labels") press("New tag") top().input = "Quick" press("Add")
-press("Labels") press("✓ Tag: Quick") press("Close")
+press("New tag") top().input = "Kids" press("Add")
+press("New tag") top().input = "Quick" press("Add")
+press("✓ Tag: Quick") press("✓ Category: Breakfast") press("New category") top().input = "Breakfast" press("Add") press("Done") press("Close")
 assert(shared.pause_auto_suspend == false and row("★ Pancakes").mandatory == "Breakfast")
-menu("Show only...") press("★ Favorites") assert(#shown[1].item_table == 1) menu("Show only...") press("Everything")
+menu("Show only...") press("★ Favorites") press("Filter") assert(#shown[1].item_table == 1) menu("Show only...") press("Show everything")
+-- A page with no recipe data is read from its text, and says so.
+assert(p:received(site .. "/post", ""))
+row("A Cocktail").callback() has(top().text, "Check it against the page") has(top().text, "• 1/2 oz Cherry syrup") has(top().text, "Garnish with cherries.")
+assert(not top().text:find("Thanks for reading")) press("Remove")
 -- Fix by hand.
 row("Grandma's soup").callback() press("Fix")
 top().input = top().input:gsub("1 onion", "2 onions") press("Done") press("Keep") press("Close")
@@ -423,4 +490,30 @@ row("Soup").callback() press("Keep") press("Close")
 net.API = "https://localhost:1"
 settings_menu("Import from Notion") has(top().text, "Import stopped") dismiss()
 assert(item("Soup"), "a failed import removes nothing")
+
+-- Updates. The repository starts out the same as what is installed.
+local function sh(command) run((command:gsub("@", dir))) end
+local function content(path) local file = io.open(dir .. path, "rb") local s = file and file:read("*a") if file then file:close() end return s end
+local function change(name, s) local file = io.open(dir .. "/repo/" .. name, "wb") file:write(s) file:close() end
+local function github(how) assert(net.request(site .. "/test/github/" .. how)) end
+sh("cp -r '" .. root .. "/recipescreen.koplugin' @/plugin && cp -r @/plugin @/repo")
+menu("Check for updates") has(top().text, "You have the latest version") dismiss() assert(not restart)
+local before, new = content("/plugin/recipescreen_recipe.lua"), content("/plugin/recipescreen_recipe.lua") .. "-- new\n"
+change("recipescreen_recipe.lua", new) change("recipescreen_extra.lua", "return {}\n")
+-- Whatever goes wrong, the installed version stays as it is.
+local function refuses(why) menu("Check for updates") has(top().text, why) dismiss() assert(not restart and content("/plugin/recipescreen_recipe.lua") == before and not content("/recipescreen-previous/main.lua")) end
+github("404") refuses("Is it still public") github("403") refuses("wants a break") github("cut") refuses("did not arrive whole") github("ok")
+local main = content("/repo/main.lua")
+change("main.lua", main .. "\nlocal x = ") refuses("doesn't start on this reader")
+change("main.lua", 'require("recipescreen_missing")') refuses("doesn't start on this reader")
+os.remove(dir .. "/repo/main.lua") refuses("doesn't hold the whole add-on")
+change("main.lua", main)
+-- The daily look only tells. A tap installs.
+mailFile("abcd efgh ijkl mnop") data.update_looked = 0 p.checked_at = 0 p.senders = {} p:onResume() for _ = 1, 3 do tick() end
+assert(content("/plugin/recipescreen_recipe.lua") == before) row("An update is ready. Tap to install it.").callback()
+has(restart, "The update is in place") assert(content("/plugin/recipescreen_recipe.lua") == new and content("/plugin/recipescreen_extra.lua") and content("/recipescreen-previous/recipescreen_recipe.lua") == before)
+assert(not pcall(row, "An update is ready. Tap to install it."))
+menu("Check for updates") has(top().text, "You have the latest version") dismiss()
+settings_menu("Go back to the version before the update") has(restart, "earlier version is back")
+assert(content("/plugin/recipescreen_recipe.lua") == before and not content("/plugin/recipescreen_extra.lua") and content("/recipescreen-previous/recipescreen_recipe.lua") == new)
 print("add-on: all checks passed")

@@ -129,18 +129,19 @@ function M.page(url)
     return nil, "the site keeps redirecting"
 end
 
---- The recipe on a web page, or nil and why not.
+--- The recipe on a web page, or nil and why not. It is `guessed` when the page has no recipe data.
 function M.recipe(url)
     -- A print page often lacks the recipe data that the normal page has.
     local site, slug = url:match("^(https?://[^/]+/)wprm_print/([^/?#]*%a[^/?#]*)")
-    local problem
+    local problem, guess
     for _, address in ipairs({ slug and site .. slug .. "/" or url, slug and url or nil }) do
         local html, err = M.page(address)
         local found = html and recipe.extract(html, M.decode)
         if found then return found end
-        problem = err or "the page has no recipe data"
+        guess = guess or html and recipe.guess(html)
+        problem = err or "the page has no recipe data, and no list of amounts that I could find in its text"
     end
-    return nil, problem
+    return guess, not guess and problem or nil
 end
 
 ---- Notion -----------------------------------------------------------------

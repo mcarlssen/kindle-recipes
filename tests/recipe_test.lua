@@ -40,3 +40,27 @@ local r = { title = "Pie", serves = "8 slices", time = 0, ingredients = { "1 cup
 local b = R.fromText(R.toText(r))
 assert(b.title == r.title and b.serves == r.serves and #b.ingredients == 1 and #b.steps == 3 and b.steps[1] == "## Crust")
 print("recipe rules: all checks passed")
+-- The table: which step works on which ingredients, and boxes that fill it without gaps.
+local T = require("recipescreen_table")
+local pancakes = { title = "Pancakes", ingredients = { "2 cups flour", "1/2 teaspoon salt", "1 3/4 cups milk", "2 large eggs", "1 cup blueberries" }, steps = {
+    "Heat the oven to 350°F.", "In a large bowl, whisk together the flour and salt.", "In another bowl, whisk the milk and eggs.",
+    "Pour the wet ingredients into the dry ingredients and stir. Bake 20 to 25 minutes." } }
+local t = T.build(pancakes, 4)
+assert(#t.before == 1 and #t.groups == 1 and #t.unnamed == 1 and t.unnamed[1].row == 5)
+local g = t.groups[1]
+assert(#g.children == 2 and #g.children[1].children == 2 and g.children[1].ops[1].step == 2 and g.children[2].children[2].row == 4 and #g.ops == 2)
+assert(T.short("Pour the milk into the brown sugar and stir well") == "pour, stir" and T.short("Bake at 350°F for 20 to 25 minutes") == "bake 350°F 20 to 25 min")
+assert(#T.build(pancakes, 1).groups[1].children == 4, "a narrow screen merges the boxes")
+for _, columns in ipairs({ 1, 3 }) do
+    local boxes, tall = T.layout(pancakes, 2, "orig", 600, columns, function(text, w) return 20 * math.ceil(#text * 8 / w) end)
+    local area = 0
+    for i, a in ipairs(boxes) do
+        area = area + a.w * a.h
+        for n = i + 1, #boxes do
+            local b = boxes[n]
+            assert(a.x + a.w <= b.x or b.x + b.w <= a.x or a.y + a.h <= b.y or b.y + b.h <= a.y, a.text .. " overlaps " .. b.text)
+        end
+    end
+    assert(area == 600 * tall and boxes[2].text == "4 cups flour")
+end
+print("recipe table: all checks passed")

@@ -282,14 +282,14 @@ local function toItem(id, mail, sender, photos, some, folder)
     local item = { id = "mail:" .. id, title = mail.subject, sender = sender }
     for i = 1, math.min(#mail.links, MAX_LINKS) do
         local found, problem = net.recipe(mail.links[i])
-        if found and #found.ingredients > 0 then
+        if found and #found.ingredients > 0 and not (item.recipe and found.guessed) then
             item.recipe, item.url, item.problem = found, mail.links[i], nil
-            break
+            if not found.guessed then break end
         end
         item.url = item.url or mail.links[1]
-        item.problem = item.problem or problem or "the page lists no ingredients"
+        item.problem = not item.recipe and (item.problem or problem or "the page lists no ingredients") or nil
     end
-    if not item.recipe then
+    if not item.recipe or item.recipe.guessed then
         local typed = recipe.fromLines(mail.subject, mail.lines)
         if #typed.ingredients > 0 then
             item.recipe, item.problem = typed, nil
