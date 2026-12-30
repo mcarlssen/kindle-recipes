@@ -602,7 +602,8 @@ function M.fromText(s)
 end
 
 --- The page shown on the screen.
-function M.render(r, scale, units)
+-- "Serves 6, 40 min", or "".
+function M.summary(r, scale)
     local t = {}
     local serves = M.scaleServes(r.serves, scale)
     if serves ~= "" then t[#t + 1] = (serves:match("^%d[%d ./]*$") and "Serves " or "") .. serves end
@@ -610,9 +611,14 @@ function M.render(r, scale, units)
         local h, m = math.floor(r.time / 60), r.time % 60
         t[#t + 1] = (h > 0 and h .. " h " or "") .. (m > 0 and m .. " min" or "")
     end
-    local out = { #t > 0 and table.concat(t, ", ") .. "\n" or nil }
+    return table.concat(t, ", ")
+end
+
+--- The recipe as text. `bold` marks up a heading.
+function M.render(r, scale, units, bold)
+    local out = {}
     if #r.ingredients > 0 then
-        out[#out + 1] = "INGREDIENTS"
+        out[#out + 1] = bold("Ingredients")
         for _, l in ipairs(r.ingredients) do
             local line, note = M.convertLine(l, scale, units)
             out[#out + 1] = "• " .. line .. (note ~= "" and "  [" .. note .. "]" or "")
@@ -620,14 +626,14 @@ function M.render(r, scale, units)
         out[#out + 1] = ""
     end
     if #r.steps > 0 then
-        out[#out + 1] = "STEPS"
+        out[#out + 1] = bold("Steps")
         if scale ~= 1 then out[#out + 1] = "[Amounts written inside the steps are not scaled.]" end
         local n = 0
         for _, l in ipairs(r.steps) do
             local section = l:match("^## (.+)")
             if section then
                 n = 0
-                out[#out + 1] = "\n" .. section
+                out[#out + 1] = "\n" .. bold(section)
             else
                 n = n + 1
                 out[#out + 1] = n .. ". " .. M.convertStep(l, units)

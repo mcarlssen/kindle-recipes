@@ -8,6 +8,7 @@ local UIManager = { event_hook = { execute = function() end } }
 function UIManager:show(w) shown[#shown + 1] = w end
 function UIManager:close(w) for i = #shown, 1, -1 do if shown[i] == w then table.remove(shown, i) end end end
 function UIManager:nextTick(f) f() end
+function UIManager:setDirty() end
 local restart
 function UIManager:askForRestart(text) restart = text end
 local tasks = {}
@@ -37,7 +38,7 @@ local drawn = {}
 preload("ui/renderimage", { renderImageFile = function(_, path)
     return { path = path, free = function(s) s.freed = true end, rotatedCopy = function(s, d) drawn[#drawn + 1] = { path = s.path, turned = d } return drawn[#drawn] end }
 end })
-for mod, kind in pairs({ imageviewer = "photo", buttondialog = "dialog", confirmbox = "confirm", infomessage = "info", inputdialog = "input", menu = "menu", qrwidget = "qr", textviewer = "viewer", ["container/widgetcontainer"] = "plugin" }) do
+for mod, kind in pairs({ imageviewer = "photo", buttondialog = "dialog", confirmbox = "confirm", infomessage = "info", inputdialog = "input", menu = "menu", qrwidget = "qr", ["container/widgetcontainer"] = "plugin" }) do
     preload("ui/widget/" .. mod, widget(kind))
 end
 preload("ui/size", { border = { window = 2 } })
@@ -46,8 +47,9 @@ local TitleBar = widget("title bar")
 local bar = TitleBar.new
 function TitleBar:new(o) o.left_button = widget("icon"):new{} return bar(self, o) end
 preload("ui/widget/titlebar", TitleBar)
-local Table = widget("table")
-preload("recipescreen_view", Table) -- the drawing itself needs the real KOReader
+preload("recipescreen_view", widget("recipe")) -- the drawing itself needs the real KOReader
+preload("ui/widget/textboxwidget", { PTF_HEADER = "", PTF_BOLD_START = "", PTF_BOLD_END = "" })
+preload("ffi/blitbuffer", {})
 preload("ui/uimanager", UIManager)
 preload("ui/trapper", { wrap = function(_, f) f() end, info = function() return true end, clear = function() end })
 local wifi = { on = true, turned_on = 0, turned_off = 0 }
@@ -59,7 +61,7 @@ local pipe, killed
 preload("ffi/util", { runInSubProcess = function(f) pipe = "" f(1, 2) return 1, 3 end, writeToFD = function(_, s) pipe = s end, readAllFromFD = function() return pipe end,
     getNonBlockingReadSize = function() return #pipe end, isSubProcessDone = function() return true end, terminateSubProcess = function() killed = true end,
     purgeDir = function(path) assert(path:sub(1, #dir) == dir) run("rm -rf '" .. path .. "'") end })
-preload("ffi/sha2", { sha1 = function(s)
+preload("ffi/sha2", { base64_to_bin = function(s) return (require("mime").unb64(s)) end, sha1 = function(s)
     local f = io.open(dir .. "/hash", "wb") f:write(s) f:close()
     local out = io.popen("sha1sum '" .. dir .. "/hash'")
     return out:read("*a"):match("^%x+"), out:close()
@@ -68,7 +70,9 @@ local shared = {}
 preload("pluginshare", shared)
 local commands = {}
 os.execute = function(c) commands[#commands + 1] = c end
-preload("device", { isKindle = function() return true end, screen = { getWidth = function() return 1072 end, getHeight = function() return 1448 end, scaleBySize = function(_, n) return n end } })
+local rotation, light = 0, 0
+preload("device", { isKindle = function() return true end, hasFrontlight = function() return true end, showLightDialog = function() light = light + 1 end, screen = {
+    getRotationMode = function() return rotation end, setRotationMode = function(_, mode) rotation = mode end, getWidth = function() return 1072 end, getHeight = function() return 1448 end, scaleBySize = function(_, n) return n end } })
 preload("logger", { err = print, warn = print })
 preload("datastorage", { getFullDataDir = function() return dir end, getSettingsDir = function() return dir end })
 local data = { update_looked = os.time() }
@@ -84,12 +88,19 @@ preload("libs/libkoreader-lfs", { mkdir = function(path) run("mkdir '" .. path .
     end, dir = function() local i = 0 return function() i = i + 1 return usb[i] end end })
 preload("socketutil", { set_timeout = function() return 5, 5 end, reset_timeout = function() end, table_sink = require("ltn12").sink.table, LARGE_BLOCK_TIMEOUT = 5, LARGE_TOTAL_TIMEOUT = 5 })
 preload("rapidjson", require("cjson"))
-local settings = { start_with = "recipescreen" }
-G_reader_settings = { readSetting = function(_, k) return settings[k] end, saveSetting = function(_, k, v) settings[k] = v end }
+local settings = { start_with = "recipescreen", screensaver_type = "disable", screensaver_show_message = true }
+G_reader_settings = { readSetting = function(_, k) return settings[k] end, saveSetting = function(_, k, v) settings[k] = v end, delSetting = function(_, k) settings[k] = nil end }
 
 local function top() return shown[#shown] end
+-- On a recipe, the header's icons go by name, and everything else is behind the amounts or the menu.
 local function press(label)
-    for _, row in ipairs(top().buttons or top().buttons_table) do
+    local on = top()
+    if on.kind == "recipe" and not (on.bar and (on.bar[1][1].text == label or on.bar[1][2] and on.bar[1][2].text == label or on.bar[2] and on.bar[2][2].text == label)) then
+        local icon = on["on" .. label]
+        if icon then return icon() end
+        if label:find("×") or label == "Metric" or label == "Grams" or label == "As written" then on.onStatus({}) else on.onMenu({}) end
+    end
+    for _, row in ipairs(top().buttons or top().bar) do
         for _, b in ipairs(row) do
             if b.text == label then
                 assert(b.enabled ~= false, label .. " is disabled")
@@ -145,6 +156,13 @@ local Plugin = dofile(root .. "/recipescreen.koplugin/main.lua")
 local function start() local p = setmetatable({ path = dir .. "/plugin" }, { __index = Plugin }) p:init() return p end
 local p = start()
 assert(#shown == 1 and shown[1].kind == "menu", "opens at start")
+-- The sleep picture is there from the start, and turning it off brings back what was there before.
+local picture = assert(io.open(settings.screensaver_document_cover, "rb")):read("*a")
+assert(settings.screensaver_type == "document_cover" and settings.screensaver_show_message == false and picture:sub(1, 4) == "\137PNG" and picture:sub(-8, -5) == "IEND")
+settings_menu("Sleep picture: on") press("Open at start: on") press("Open at start: off") UIManager:close(top())
+assert(settings.screensaver_type == "disable" and settings.screensaver_show_message == true and settings.screensaver_document_cover == nil)
+start() assert(settings.screensaver_type == "disable", "off stays off")
+settings_menu("Sleep picture: off") UIManager:close(top()) assert(settings.screensaver_type == "document_cover")
 local function item(title)
     for id, i in pairs(p.items) do if i.title == title then return i, id end end
 end
@@ -208,7 +226,7 @@ p:onSuspend() assert(not p.checking and wifi.turned_off == 2)
 p.checked_at = 0 p:onResume() p.checking.since = 0 tick() assert(not p.checking and p.mail_problem == "There is no WiFi." and #shown == 1)
 wifi.on = true
 -- Keep it, and it stays. The senders can be changed later.
-row("Buffalo dip").callback() has(top().text, "From bob@icloud.com") press("Keep") press("Close")
+row("Buffalo dip").callback() has(top().note, "From bob@icloud.com") press("Keep") press("Back")
 assert(item("Buffalo dip").confirmed and row("Buffalo dip").mandatory == nil)
 settings_menu("Who can send") press("✓ bob@icloud.com") press("✗ bob@icloud.com") press("Done")
 -- Mail that a machine wrote, and odd senders.
@@ -279,9 +297,9 @@ local pie = item("Pie")
 assert(pie and pie.recipe.serves == "4" and #pie.recipe.ingredients == 3 and pie.recipe.ingredients[3] == "1/2 cup milk" and pie.recipe.steps[1] == "Mix well.")
 assert(row("Pie").mandatory == "New" and not pie.pending)
 row("Pie").callback()
-has(top().text, "Check every amount against it") has(top().text, "[?] marks what") has(top().text, "more than one recipe") has(top().text, "• [?] tsp salt")
+has(top().note, "Check every amount against it") has(top().note, "[?] marks what") has(top().note, "more than one recipe") has(top().text, "• [?] tsp salt")
 press("Show the photo") assert(top().kind == "photo") UIManager:close(top())
-press("Keep") press("+") press("+") has(top().text, "4 cups all-purpose flour") has(top().text, "[?] tsp salt  [left as written") press("Show the photo") UIManager:close(top()) press("Close")
+press("Keep") press("2×") has(top().text, "4 cups all-purpose flour") has(top().text, "[?] tsp salt  [left as written") press("Show the photo") UIManager:close(top()) press("Back")
 local refused = 0
 for _, i in pairs(p.items) do
     if i.photos and not i.recipe then
@@ -431,25 +449,31 @@ assert(zmq == nil and #shown == 1 and data.word == word, "sleep stops it, and th
 assert(row("Pancakes").mandatory == "New")
 row("Pancakes").callback()
 assert(shared.pause_auto_suspend == true)
-press("+") press("+") has(top().text, "Serves 8") has(top().text, "4 cups all-purpose flour")
-press("Units: as written") press("Units: metric") has(top().text, "480 g all-purpose flour") press("Keep") has(top().text, "480 g all-purpose flour") press("Units: grams")
--- As a table, which stays on for the next recipe.
-press("Table") assert(top().kind == "table" and top().scale == 2 and top().recipe.title == "Pancakes") press("+") assert(top().kind == "table" and top().scale == 3)
-press("Scale: 3x") press("Text") assert(top().kind == "viewer")
+press("2×") has(top().status, "Serves 8") has(top().text, "4 cups all-purpose flour")
+press("Metric") press("Grams") has(top().text, "480 g all-purpose flour") press("Keep") has(top().text, "480 g all-purpose flour") assert(top().status == "Serves 8  ·  2×  ·  Grams")
+-- As a table, which turns the screen, and stays on for the next recipe.
+press("Switch") assert(top().as_table and top().scale == 2 and rotation == 1) press("3×") assert(top().as_table and top().scale == 3 and rotation == 1)
+press("Turn the screen") assert(rotation == 3) press("Turn the screen") assert(rotation == 0) press("Turn the screen") assert(rotation == 1)
+press("Back") assert(rotation == 0, "the list is upright again") row("Pancakes").callback() assert(top().as_table and rotation == 1)
+press("Edit") assert(rotation == 0) press("Cancel") assert(rotation == 1)
+press("Switch") assert(not top().as_table and rotation == 0)
+press("Brightness") menu("Brightness") assert(light == 2)
+press("Rename") assert(top().input == "Pancakes") top().input = " Flapjacks " press("Rename") assert(top().title == "Flapjacks" and item("Flapjacks").recipe.title == "Flapjacks")
+press("Rename") top().input = "Pancakes" press("Rename") press("As written")
 -- Favorite, category and tags.
-press("☆ Favorite") press("Labels") press("New category") top().input = " Breakfast " press("Add")
+press("Favorite") press("Labels") press("New category") top().input = " Breakfast " press("Add")
 press("New tag") top().input = "Kids" press("Add")
 press("New tag") top().input = "Quick" press("Add")
-press("✓ Tag: Quick") press("✓ Category: Breakfast") press("New category") top().input = "Breakfast" press("Add") press("Done") press("Close")
+press("✓ Tag: Quick") press("✓ Category: Breakfast") press("New category") top().input = "Breakfast" press("Add") press("Done") press("Back")
 assert(shared.pause_auto_suspend == false and row("★ Pancakes").mandatory == "Breakfast")
 menu("Show only...") press("★ Favorites") press("Filter") assert(#shown[1].item_table == 1) menu("Show only...") press("Show everything")
 -- A page with no recipe data is read from its text, and says so.
 assert(p:received(site .. "/post", ""))
-row("A Cocktail").callback() has(top().text, "Check it against the page") has(top().text, "• 1/2 oz Cherry syrup") has(top().text, "Garnish with cherries.")
+row("A Cocktail").callback() has(top().note, "Check it against the page") has(top().text, "• 1/2 oz Cherry syrup") has(top().text, "Garnish with cherries.")
 assert(not top().text:find("Thanks for reading")) press("Remove")
 -- Fix by hand.
-row("Grandma's soup").callback() press("Fix")
-top().input = top().input:gsub("1 onion", "2 onions") press("Done") press("Keep") press("Close")
+row("Grandma's soup").callback() press("Edit")
+top().input = top().input:gsub("1 onion", "2 onions") press("Done") press("Keep") press("Back")
 assert(item("Grandma's soup").recipe.ingredients[2] == "2 onions")
 
 -- Notion is optional, and only ever read.
@@ -462,7 +486,7 @@ f = io.open(dir .. "/notion-key.txt", "w") f:write("\239\187\191ntn_test\r\n") f
 settings_menu("Import from Notion") has(top().text, "4 links in Notion") has(top().text, "3 new") has(top().text, "1 could not be read") dismiss()
 assert(row("Buffalo dip") and row("Blank").mandatory == "Couldn't read this one" and p.items.p1.tags.Quick)
 row("Blank").callback() has(top().title, "Couldn't read this one") UIManager:close(top())
-row("Blocked salad").callback() has(top().text, "text saved in Notion, because the web page didn't work: The site answered with error 403") has(top().text, "• 2 cups all-purpose flour")
+row("Blocked salad").callback() has(top().note, "text saved in Notion, because the web page didn't work: The site answered with error 403") has(top().text, "• 2 cups all-purpose flour")
 press("Remove")
 assert(not p.items.p3 and #shown == 1)
 p.items.p2.category = "Dips"
@@ -480,13 +504,13 @@ assert(back.confirmed and back.recipe.ingredients[2] == "2 onions" and #back.rec
 for _, i in pairs(p.items) do if i.favorite then assert(i.category == "Breakfast" and i.tags.Kids and not i.tags.Quick) end end
 f = io.open(dir .. "/recipes-backup.json", "w") f:write('{"recipes":{"a":{"title":"Odd","tags":[1],"recipe":{"ingredients":["1 cup milk",{"x":1}],"time":"soon"}},"b":7,"c":{"title":5,"recipe":{}}}}') f:close()
 settings_menu("Restore a backup") has(top().text, "Restore 1 recipes?") top().ok_callback() UIManager:close(top()) dismiss()
-row("Odd").callback() has(top().text, "• 1 cup milk") press("Close")
+row("Odd").callback() has(top().text, "• 1 cup milk") press("Back")
 f = io.open(dir .. "/recipes-backup.json", "w") f:write("not json") f:close()
 settings_menu("Restore a backup") has(top().text, "no recipes in this file") dismiss()
 
 -- Over USB, with no connection at all.
 settings_menu("Add from USB") has(top().text, "1 recipes added") has(top().text, "empty.html") dismiss()
-row("Soup").callback() press("Keep") press("Close")
+row("Soup").callback() press("Keep") press("Back")
 net.API = "https://localhost:1"
 settings_menu("Import from Notion") has(top().text, "Import stopped") dismiss()
 assert(item("Soup"), "a failed import removes nothing")

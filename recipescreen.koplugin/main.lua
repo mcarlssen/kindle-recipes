@@ -11,6 +11,7 @@ Opening at start-up and keeping the reader awake follow the approach of Lardo
 (https://github.com/ArturZurawski/lardo.koplugin, MIT, copyright 2026 az).
 ]]
 
+local Blitbuffer = require("ffi/blitbuffer")
 local ButtonDialog = require("ui/widget/buttondialog")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
@@ -26,11 +27,12 @@ local PluginShare = require("pluginshare")
 local QRWidget = require("ui/widget/qrwidget")
 local RenderImage = require("ui/renderimage")
 local Size = require("ui/size")
-local TextViewer = require("ui/widget/textviewer")
+local TextBoxWidget = require("ui/widget/textboxwidget")
 local TitleBar = require("ui/widget/titlebar")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local base64_to_bin = require("ffi/sha2").base64_to_bin
 local ffiutil = require("ffi/util")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
@@ -39,14 +41,15 @@ local net = require("recipescreen_net")
 local photo = require("recipescreen_photo")
 local receive = require("recipescreen_receive")
 local recipe = require("recipescreen_recipe")
-local TableView = require("recipescreen_view")
 local update = require("recipescreen_update")
+local View = require("recipescreen_view")
 local Screen = Device.screen
 
 local SAVED_LINKS = "20031bb6-65a2-8194-a6bb-000b5ee8a3a9"
 local ID = "recipescreen"
 local SCALES = { 0.5, 1, 1.5, 2, 3 }
-local UNITS = { orig = { "Units: as written", "metric" }, metric = { "Units: metric", "weight" }, weight = { "Units: grams", "orig" } }
+local UNITS = { { "orig", "As written" }, { "metric", "Metric" }, { "weight", "Grams" } }
+local TURNS = { [0] = 1, [1] = 3, [3] = 0 } -- upright, landscape, landscape the other way around
 local AWAKE_SECONDS = 240
 local PORT = 8765
 local RECEIVE_SECONDS = 600 -- Receive recipes closes after this long without a visitor
@@ -75,6 +78,7 @@ function RecipeScreen:init()
     self.mail_seen = store:readSetting("mail_seen", {})
     self.asks = store:readSetting("asks", {})
     self.removed = store:readSetting("removed", {}) -- Notion links deleted here, so an import leaves them out
+    if store:readSetting("sleep_picture") == nil then self:sleepPicture(true) end
     if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
     if not opened_at_start and not self.document and G_reader_settings:readSetting("start_with") == ID then
         opened_at_start = true
@@ -274,27 +278,35 @@ function RecipeScreen:search()
     dialog:onShowKeyboard()
 end
 
-function RecipeScreen:choose(title, choices)
+-- A list of choices. With `button`, the header button it belongs to, it hangs under that.
+function RecipeScreen:choose(title, choices, button)
     local dialog
     local buttons = {}
     for _, c in ipairs(choices) do
-        buttons[#buttons + 1] = { { text = c[1], callback = function()
+        buttons[#buttons + 1] = { { text = c[1], menu_style = true, callback = function()
             UIManager:close(dialog)
             c[2]()
         end } }
     end
-    dialog = ButtonDialog:new{ title = title, title_align = "center", buttons = buttons }
+    dialog = ButtonDialog:new{ title = title, buttons = buttons, width_factor = button and 0.6, anchor = button and function() return button.dimen, true end }
     UIManager:show(dialog)
 end
 
+-- KOReader's own window for the light, or nil on a reader without one.
+local function brightness()
+    return Device:hasFrontlight() and { "Brightness", function() Device:showLightDialog() end } or nil
+end
+
 function RecipeScreen:showMenu()
-    self:choose("Recipes", {
+    local choices = {
         { "Show only...", function() self:chooseFilter() end },
-        { "Check for new recipes", function() self:check(true) end },
         { "Labels", function() self:manageLabels() end },
+        { "Check for new recipes", function() self:check(true) end },
         { "Check for updates", function() self:update() end },
         { "Settings", function() self:showSettings() end },
-    })
+    }
+    table.insert(choices, 3, brightness())
+    self:choose(nil, choices, self.list.custom_title_bar.left_button)
 end
 
 function RecipeScreen:showSettings()
@@ -302,6 +314,10 @@ function RecipeScreen:showSettings()
     local choices = {
         { "Open at start: " .. (at_start and "on" or "off"), function()
             G_reader_settings:saveSetting("start_with", at_start and "filemanager" or ID)
+            self:showSettings()
+        end },
+        { "Sleep picture: " .. (store:readSetting("sleep_picture") and "on" or "off"), function()
+            self:sleepPicture(not store:readSetting("sleep_picture"))
             self:showSettings()
         end },
         { "Who can send", function() self:showSenders() end },
@@ -319,6 +335,28 @@ function RecipeScreen:showSettings()
         end }
     end
     self:choose("Settings", choices)
+end
+
+-- Has KOReader show the picture while the reader sleeps, or go back to what it showed before.
+function RecipeScreen:sleepPicture(on)
+    local path = self.folder .. "/recipe-sleep.png"
+    local use = { screensaver_type = "document_cover", screensaver_document_cover = path, screensaver_show_message = false }
+    if on then
+        local f = io.open(path, "wb")
+        if not f then return end
+        f:write(base64_to_bin((require("recipescreen_sleep"):gsub("%s", ""))))
+        f:close()
+        local before = {}
+        for key in pairs(use) do before[key] = G_reader_settings:readSetting(key) end
+        store:saveSetting("sleep_before", before)
+    else
+        use = store:readSetting("sleep_before", {})
+    end
+    for _, key in ipairs({ "screensaver_type", "screensaver_document_cover", "screensaver_show_message" }) do
+        if use[key] == nil then G_reader_settings:delSetting(key) else G_reader_settings:saveSetting(key, use[key]) end
+    end
+    store:saveSetting("sleep_picture", on)
+    save()
 end
 
 --- Asks GitHub for a new version, and installs it. Your recipes and settings are kept outside the add-on, so they stay.
@@ -506,12 +544,25 @@ end
 
 ---- one recipe -------------------------------------------------------------
 
-function RecipeScreen:close()
+-- `turned` leaves the screen the way it is, for when another recipe screen follows.
+function RecipeScreen:close(turned)
     if self.viewer then
         UIManager:close(self.viewer)
         self.viewer = nil
     end
     self:keepAwake(false)
+    if not turned then self:turn(nil) end
+end
+
+-- Turns the screen for a table. nil puts it back the way it was.
+function RecipeScreen:turn(mode)
+    if mode and not self.upright then self.upright = Screen:getRotationMode() end
+    local to = mode or self.upright
+    if not mode then self.upright = nil end
+    if to and to ~= Screen:getRotationMode() then
+        Screen:setRotationMode(to)
+        UIManager:setDirty("all", "full")
+    end
 end
 
 function RecipeScreen:open(id, scale, units)
@@ -526,58 +577,27 @@ function RecipeScreen:open(id, scale, units)
         return
     end
     scale, units = scale or 1, units or store:readSetting("units") or "orig"
-    self:close()
-    local function again(s, u) return function() self:open(id, s, u) end end
-    local at = 2
-    for i, s in ipairs(SCALES) do if s == scale then at = i end end
-    local possible = #item.recipe.ingredients > 0 and #item.recipe.steps > 0
-    local as_table = possible and store:readSetting("as_table")
-    local buttons = {
-        {
-            { text = "−", enabled = at > 1, callback = again(SCALES[at - 1], units) },
-            { text = "Scale: " .. recipe.pretty(scale) .. "x", callback = again(1, units) },
-            { text = "+", enabled = at < #SCALES, callback = again(SCALES[at + 1], units) },
-            { text = UNITS[units][1], callback = function()
-                store:saveSetting("units", UNITS[units][2])
-                save()
-                self:open(id, scale, UNITS[units][2])
-            end },
-        },
-        {
-            { text = as_table and "Text" or "Table", enabled = possible, callback = function()
-                store:saveSetting("as_table", not as_table)
-                save()
-                self:open(id, scale, units)
-            end },
-            { text = item.favorite and "★ Favorite" or "☆ Favorite", callback = function()
-                item.favorite = not item.favorite
-                save()
-                self:open(id, scale, units)
-            end },
-            { text = "Labels", callback = function() self:editLabels(id) end },
-            { text = "Fix", callback = function() self:edit(id) end },
-            { text = "Close", callback = function() self:closeToList() end },
-        },
-    }
+    self:close(true)
+    local as_table = store:readSetting("as_table") and #item.recipe.ingredients > 0 and #item.recipe.steps > 0
+    local bar
     if not item.confirmed then
+        bar = { {
+            { text = "Remove", font_bold = false, callback = function() self:remove(id) end },
+            { text = "Keep", callback = function()
+                item.confirmed, item.other = true, nil
+                save()
+                self:open(id, scale, units)
+            end },
+        } }
         if item.other then
-            table.insert(buttons, 1, { { text = item.clipped and "Use web page" or "Use Notion text", callback = function()
+            table.insert(bar, 1, { { text = item.clipped and "Use web page" or "Use Notion text", font_bold = false, callback = function()
                 item.recipe, item.other = item.other, item.recipe
                 item.clipped = not item.clipped
                 save()
                 self:open(id, scale, units)
             end } })
         end
-        table.insert(buttons, 1, {
-            { text = "Remove", callback = function() self:remove(id) end },
-            { text = "Keep", callback = function()
-                item.confirmed, item.other = true, nil
-                save()
-                self:open(id, scale, units)
-            end },
-        })
     end
-    if item.photos then buttons[#buttons + 1] = { { text = "Show the photo", callback = function() self:showPhotos(id) end } } end
     local note = ""
     if not item.confirmed then
         note = (item.sender and "From " .. item.sender .. "\n" or "")
@@ -589,25 +609,82 @@ function RecipeScreen:open(id, scale, units)
             .. (item.others and "The photo shows more than one recipe. Only one was read.\n" or "")
             .. (#item.recipe.ingredients == 0 and "I found no ingredient list.\n" or "") .. "\n"
     end
-    local function closed()
-        self.viewer = nil -- it has closed itself
-        self:closeToList()
+    local status = { recipe.summary(item.recipe, scale), recipe.pretty(scale) .. "×" }
+    if status[1] == "" then table.remove(status, 1) end
+    for _, u in ipairs(UNITS) do if u[1] == units then status[#status + 1] = u[2] end end
+    local text = recipe.render(item.recipe, scale, units, function(s) return TextBoxWidget.PTF_BOLD_START .. s .. TextBoxWidget.PTF_BOLD_END end)
+    local function show(in_table)
+        self:turn(in_table and (store:readSetting("table_turn") or 1) or nil)
+        return View:new{
+            title = item.title, status = table.concat(status, "  ·  "), favorite = item.favorite, bar = bar,
+            note = (in_table and "" or TextBoxWidget.PTF_HEADER) .. note, text = text, recipe = item.recipe, scale = scale, units = units, as_table = in_table,
+            onBack = function() self:closeToList() end,
+            onFavorite = function()
+                item.favorite = not item.favorite
+                save()
+                self:open(id, scale, units)
+            end,
+            onSwitch = function()
+                store:saveSetting("as_table", not as_table)
+                save()
+                self:open(id, scale, units)
+            end,
+            onStatus = function(button) self:chooseAmounts(id, scale, units, button) end,
+            onMenu = function(button) self:showRecipeMenu(id, scale, units, button) end,
+        }
     end
-    if as_table then
-        local ok, view = pcall(TableView.new, TableView, { title = item.title, recipe = item.recipe, scale = scale, units = units, note = note, buttons_table = buttons, close_callback = closed })
-        if ok then self.viewer = view else logger.err("Recipe screen: no table for", item.title, view) end
+    local ok, view = pcall(show, as_table)
+    if not ok then
+        logger.err("Recipe screen: no table for", item.title, view)
+        as_table, view = false, show(false)
     end
-    self.viewer = self.viewer or TextViewer:new{
-        title = item.title,
-        title_multilines = true,
-        text = note .. recipe.render(item.recipe, scale, units),
-        width = Screen:getWidth(),
-        height = Screen:getHeight(),
-        buttons_table = buttons,
-        close_callback = closed,
-    }
+    self.viewer = view
     UIManager:show(self.viewer)
     self:keepAwake(true)
+end
+
+-- How much, and in what units. The choices that hold now are gray.
+function RecipeScreen:chooseAmounts(id, scale, units, button)
+    local dialog
+    local function choice(text, now, s, u)
+        return { text = text, font_bold = now, background = now and Blitbuffer.COLOR_LIGHT_GRAY or nil, callback = function()
+            UIManager:close(dialog)
+            store:saveSetting("units", u)
+            save()
+            self:open(id, s, u)
+        end }
+    end
+    local rows = { {}, {} }
+    for i, s in ipairs(SCALES) do rows[1][i] = choice(recipe.pretty(s) .. "×", s == scale, s, units) end
+    for i, u in ipairs(UNITS) do rows[2][i] = choice(u[2], u[1] == units, scale, u[1]) end
+    dialog = ButtonDialog:new{ buttons = rows, anchor = function() return button.dimen, true end }
+    UIManager:show(dialog)
+end
+
+function RecipeScreen:showRecipeMenu(id, scale, units, button)
+    local item = self.items[id]
+    local choices = {
+        { "Labels", function() self:editLabels(id) end },
+        { "Rename", function()
+            self:ask("Rename", nil, function(name)
+                item.title, item.recipe.title = name, name
+                save()
+                self:open(id, scale, units)
+            end, item.title)
+        end },
+        { "Edit", function() self:edit(id) end },
+    }
+    if item.photos then choices[#choices + 1] = { "Show the photo", function() self:showPhotos(id) end } end
+    if self.viewer.as_table then
+        choices[#choices + 1] = { "Turn the screen", function()
+            store:saveSetting("table_turn", TURNS[Screen:getRotationMode()] or 1)
+            save()
+            self:open(id, scale, units)
+        end }
+    end
+    choices[#choices + 1] = brightness()
+    if item.confirmed then choices[#choices + 1] = { "Remove", function() self:askRemove(id) end } end
+    self:choose(nil, choices, button)
 end
 
 function RecipeScreen:closeToList()
@@ -653,7 +730,6 @@ function RecipeScreen:editLabels(id)
             choices[#choices + 1] = { (has and "✓ " or "") .. KINDS[kind] .. name, function() set(kind, name, not has) end }
         end
     end
-    choices[#choices + 1] = { "Remove this recipe", function() self:askRemove(id) end }
     choices[#choices + 1] = { "Done", function() end }
     self:choose(item.title, choices)
 end
@@ -730,7 +806,7 @@ function RecipeScreen:edit(id)
     self:close()
     local dialog
     dialog = InputDialog:new{
-        title = "Fix the recipe",
+        title = "Edit the recipe",
         input = recipe.toText(item.recipe),
         fullscreen = true,
         allow_newline = true,
@@ -784,7 +860,7 @@ end
 function RecipeScreen:onCloseWidget()
     self:stopReceiving()
     self:stopCheck()
-    self:keepAwake(false)
+    self:close()
 end
 
 ---- mail -------------------------------------------------------------------

@@ -10,9 +10,11 @@ Put all the pages of one recipe in one mail, and only one recipe in a mail.
 
 COOKING
 Wake the Kindle and tap a recipe. The first time, press Keep or Remove.
-- and + change the amounts. "Units: as written" switches to metric, then to grams.
-"Table" shows the recipe the way cookingforengineers.com does: ingredients on the left, and each step a box to the right
-that spans what it works on. The boxes are worked out from the words of the steps, so they can be wrong. "Text" goes back.
+Tap the line under the name to change the amounts, or to switch to metric or grams.
+The star makes it a favorite. The icon beside it shows the recipe the way cookingforengineers.com does, with the screen turned:
+ingredients on the left, and each step a box to the right that spans what it works on.
+The boxes are worked out from the words of the steps, so they can be wrong. Tap the icon again to go back to the text.
+The menu at the top right has labels, renaming, editing, brightness and removing. For a table it can also turn the screen the other way.
 A page with no recipe data, like a blog post, is read from its text. Check such a recipe against the page.
 The first mail from a new address asks once whether to accept recipes from it.
 
@@ -48,7 +50,7 @@ Tap the magnifying glass to search names, ingredients and labels.
 and one of the chosen categories.
 
 LABELS
-Open a recipe and tap Labels to give it tags or a category.
+Open a recipe, and tap Labels in its menu to give it tags or a category.
 "Labels" in the menu shows them all. Pick one to choose its recipes from one list, to rename it, or to delete it.
 
 UPDATES
@@ -84,8 +86,10 @@ IN SETTINGS, IF YOU WANT IT
 - Add from USB: reads recipe pages saved as .html in koreader/recipes.
 - Import from Notion: copies links tagged Food. Needs a read-only key in koreader/notion-key.txt.
 
-ALSO WORTH SETTING IN KOREADER
-Screen, Sleep screen, Wallpaper: leave the screen as it is, so the recipe stays visible.
+THE SLEEP PICTURE
+It is cut from https://images.unsplash.com/vector-1761568686318-6c066a002be1 (Unsplash License).
+"Sleep picture" in Settings turns it off, and brings back what KOReader showed before.
+To use another one, replace koreader/recipe-sleep.png with a picture of 1072 by 1448.
 
 TESTS
 tests/run.sh checks the recipe rules, and runs the add-on with stand-ins for KOReader's screens,
