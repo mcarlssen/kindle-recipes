@@ -54,11 +54,11 @@ local AWAKE_SECONDS = 240
 local PORT = 8765
 local RECEIVE_SECONDS = 600 -- Receive recipes closes after this long without a visitor
 local MAX_WAITING = 50
-local CHECK_EVERY = 300 -- seconds between checks that nobody asked for
 local CHECK_LIMIT = 300 -- a check, or the reading of one photo, that takes longer is stopped
 local FILTER_ROWS = 8 -- tags and categories on one page of Show only, so that its Filter button stays in view
 local UPDATE_EVERY = 24 * 3600 -- seconds between looks for a new version that nobody asked for
 local WIFI_WAIT = 60 -- KOReader allows 45 seconds for this
+local WIFI_LOOK = 5 -- seconds between looks at whether WiFi is there
 
 pcall(function() require("ui/plugin/insert_menu").add(ID) end)
 
@@ -216,7 +216,114 @@ function RecipeScreen:titleBar()
         overlap_offset = { size + 3 * pad, 0 },
         callback = function() self:search() end,
     })
+    self.wifi_icon = IconButton:new{
+        icon = self:wifiIcon(),
+        width = size,
+        height = size,
+        padding = pad,
+        overlap_offset = { Screen:getWidth() - 2 * (size + 2 * pad) - pad, 0 },
+        callback = function() self:toggleWiFi() end,
+    }
+    table.insert(bar, self.wifi_icon)
     return bar
+end
+
+---- WiFi -------------------------------------------------------------------
+
+-- WiFi is off between uses. A mail check, an update or a link turns it on for as long as that takes.
+-- Turned on with the icon, it stays on until the icon is tapped again or the Kindle sleeps.
+
+local function later(seconds, step) UIManager:scheduleIn(seconds, step) end
+
+-- Turns WiFi on, and calls `yes` once it is really there or `no` after a minute.
+-- It asks again every 20 seconds, because the Kindle can miss it just after a sleep.
+local function waitForWiFi(wait, yes, no)
+    local waited = 0
+    local function look()
+        if waited % 20 == 0 then NetworkMgr:restoreWifiAsync() end
+        if NetworkMgr:isConnected() and NetworkMgr:hasDefaultRoute() then return yes() end
+        if waited >= WIFI_WAIT then return no() end
+        waited = waited + 1
+        wait(1, look)
+    end
+    look()
+end
+
+-- Turns WiFi off, unless something still needs it.
+function RecipeScreen:releaseWiFi()
+    if self.wifi_by_hand or self.wifi_busy or self.checking or self.receiver then return end
+    NetworkMgr:turnOffWifi()
+end
+
+-- For what someone asked for on the screen. WiFi stays on until `work` calls the function that it gets.
+function RecipeScreen:withWiFi(work)
+    if self.wifi_busy then return end
+    self.wifi_busy = true
+    local info = not NetworkMgr:isConnected() and InfoMessage:new{ text = "Turning WiFi on..." }
+    if info then UIManager:show(info) end
+    local function done()
+        self.wifi_busy = nil
+        self:releaseWiFi()
+    end
+    waitForWiFi(later, function()
+        if info then UIManager:close(info) end
+        work(done)
+    end, function()
+        if info then UIManager:close(info) end
+        done()
+        say("There is no WiFi. Tap the WiFi icon on the main screen to choose a network.")
+    end)
+end
+
+function RecipeScreen:online(work)
+    self:withWiFi(function(done)
+        Trapper:wrap(function()
+            local ok, answer = pcall(work)
+            Trapper:clear()
+            if not ok then logger.err("Recipe screen:", answer) end
+            if answer then say(ok and answer or "Something went wrong:\n" .. tostring(answer)) end
+            done()
+        end)
+    end)
+end
+
+function RecipeScreen:wifiIcon() return NetworkMgr:isConnected() and "wifi.open.100" or "wifi.open.0" end
+
+function RecipeScreen:watchWiFi()
+    self:stopWatching()
+    self.wifi_task = function()
+        if not self.list then return end
+        local icon = self:wifiIcon()
+        if icon ~= self.wifi_icon.icon then
+            self.wifi_icon:setIcon(icon)
+            if not self.viewer then UIManager:setDirty(self.list, function() return "ui", self.wifi_icon.dimen end) end
+        end
+        UIManager:scheduleIn(WIFI_LOOK, self.wifi_task)
+    end
+    self.wifi_task()
+end
+
+function RecipeScreen:stopWatching()
+    if self.wifi_task then UIManager:unschedule(self.wifi_task) end
+end
+
+function RecipeScreen:toggleWiFi()
+    if not NetworkMgr:isConnected() then
+        self.wifi_by_hand = true
+        NetworkMgr:toggleWifiOn(nil, nil, true) -- shows the networks if it knows none of them
+        self:watchWiFi()
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = "WiFi is on. Turn it off?",
+        ok_text = "Turn off",
+        ok_callback = function()
+            self.wifi_by_hand = nil
+            self:stopCheck(true)
+            NetworkMgr:toggleWifiOff(nil, true)
+            self:watchWiFi()
+        end,
+    })
 end
 
 function RecipeScreen:showList()
@@ -237,6 +344,7 @@ function RecipeScreen:showList()
                 ok_text = "Close",
                 ok_callback = function()
                     UIManager:close(menu)
+                    self:stopWatching()
                     self.list = nil
                 end,
             })
@@ -245,6 +353,7 @@ function RecipeScreen:showList()
     }
     self.list.custom_title_bar.show_parent = self.list
     UIManager:show(self.list)
+    self:watchWiFi()
     self:check()
 end
 
@@ -565,7 +674,8 @@ function RecipeScreen:turn(mode)
     end
 end
 
-function RecipeScreen:open(id, scale, units)
+-- `header` shows the header of a table from the start.
+function RecipeScreen:open(id, scale, units, header)
     local item = self.items[id]
     if not item.recipe then
         self:close()
@@ -618,11 +728,12 @@ function RecipeScreen:open(id, scale, units)
         return View:new{
             title = item.title, status = table.concat(status, "  ·  "), favorite = item.favorite, bar = bar,
             note = (in_table and "" or TextBoxWidget.PTF_HEADER) .. note, text = text, recipe = item.recipe, scale = scale, units = units, as_table = in_table,
+            header_shown = header or bar ~= nil, -- a new recipe has its warnings and Keep there
             onBack = function() self:closeToList() end,
             onFavorite = function()
                 item.favorite = not item.favorite
                 save()
-                self:open(id, scale, units)
+                self:open(id, scale, units, true)
             end,
             onSwitch = function()
                 store:saveSetting("as_table", not as_table)
@@ -781,7 +892,7 @@ function RecipeScreen:tryAgain(id)
         self.items[id].pending = true
         save()
         self:refreshList()
-        self:stopCheck()
+        self:stopCheck(true)
         self:check(true)
         return
     end
@@ -849,17 +960,23 @@ end
 function RecipeScreen:onSuspend()
     self:stopReceiving()
     self:stopCheck()
+    self:stopWatching()
+    self.wifi_by_hand = nil
     if self.awake_task then UIManager:unschedule(self.awake_task) end
 end
 
 function RecipeScreen:onResume()
     if self.viewer then self:keepAwake(true) end
-    if self.list then self:check() end
+    if self.list then
+        self:watchWiFi()
+        self:check()
+    end
 end
 
 function RecipeScreen:onCloseWidget()
     self:stopReceiving()
     self:stopCheck()
+    self:stopWatching()
     self:close()
 end
 
@@ -881,16 +998,14 @@ function RecipeScreen:check(asked)
         if asked then say(err) end
         return
     end
-    if self.checking then return end
-    if not asked and os.time() - (self.checked_at or 0) < CHECK_EVERY then return end
-    self.checking = { asked = asked, since = os.time(), tried = {} }
     if asked then UIManager:show(InfoMessage:new{ text = "Checking for new recipes...", timeout = 2 }) end
-    if not NetworkMgr:isConnected() then
-        self.checking.wifi = true -- ours to turn off again
-        NetworkMgr:restoreWifiAsync()
+    if self.checking then
+        self.checking.asked = self.checking.asked or asked
+        return
     end
+    self.checking = { asked = asked, tried = {} }
     if lfs.attributes(self.photos, "mode") ~= "directory" then lfs.mkdir(self.photos) end
-    self:waitForWiFi(settings)
+    self:checkMail(settings)
 end
 
 function RecipeScreen:every(seconds, step)
@@ -898,8 +1013,8 @@ function RecipeScreen:every(seconds, step)
     UIManager:scheduleIn(seconds, step)
 end
 
-function RecipeScreen:waitForWiFi(settings)
-    if NetworkMgr:isConnected() then
+function RecipeScreen:checkMail(settings)
+    waitForWiFi(function(seconds, step) self:every(seconds, step) end, function()
         local look = os.time() - store:readSetting("update_looked", 0) > UPDATE_EVERY
         self:run(function()
             local found, err = mail.check(settings, self.mail_seen, self.senders, self.photos)
@@ -909,11 +1024,10 @@ function RecipeScreen:waitForWiFi(settings)
             end
             return found, err
         end, function(found) self:gotMail(found) end)
-    elseif os.time() - self.checking.since > WIFI_WAIT then
+    end, function()
+        self.checking.again = true
         self:gotMail({ err = "There is no WiFi." })
-    else
-        self:every(1, function() self:waitForWiFi(settings) end)
-    end
+    end)
 end
 
 -- Runs one piece of a check in its own process. `done` gets the table that `work` returned, or {err}.
@@ -958,26 +1072,31 @@ function RecipeScreen:reap()
     collect()
 end
 
--- Stops the check, and turns WiFi off if the check turned it on.
-function RecipeScreen:stopCheck()
+-- Stops the check, and turns WiFi off, unless it is `kept` on for what comes next.
+function RecipeScreen:stopCheck(kept)
     local c = self.checking
     if not c then return end
     if self.check_task then UIManager:unschedule(self.check_task) end
     self:reap()
     self.checking = nil
-    if c.wifi and not self.receiver then NetworkMgr:turnOffWifi() end
+    if not kept then self:releaseWiFi() end
 end
 
 function RecipeScreen:gotMail(found)
     local c = self.checking
     if found.err then
+        -- Just after a sleep, the WiFi can look ready before it is. One more try covers that.
+        if not c.asked and not c.again and found.err ~= mail.REFUSED then
+            c.again = true
+            return self:every(10, function() self:checkMail(self:mailSettings()) end)
+        end
         self:stopCheck()
         logger.warn("Recipe screen: mail check:", found.err)
         self.mail_problem = found.err
         if c.asked then say("Couldn't check for new recipes.\n\n" .. found.err) end
         return
     end
-    self.checked_at, self.mail_problem = os.time(), nil
+    self.mail_problem = nil
     local count = 0
     for i, item in ipairs(found.items) do
         local known = false
@@ -1051,7 +1170,7 @@ function RecipeScreen:answer(address)
             save()
             self:refreshList()
             if yes then
-                self:stopCheck()
+                self:stopCheck(true)
                 self:check(true)
             end
         end
@@ -1081,19 +1200,6 @@ function RecipeScreen:add(id, found, more)
     local item = { id = id, title = found.title ~= "" and found.title or "Recipe with no name", tags = {}, recipe = found, at = os.time() }
     for k, v in pairs(more or {}) do item[k] = v end
     self.items[id] = item
-end
-
--- Turns WiFi on the way KOReader is set up to, and hands it back afterwards.
-function RecipeScreen:online(work)
-    NetworkMgr:runWhenConnected(function()
-        Trapper:wrap(function()
-            local ok, answer = pcall(work)
-            Trapper:clear()
-            if not ok then logger.err("Recipe screen:", answer) end
-            if answer then say(ok and answer or "Something went wrong:\n" .. tostring(answer)) end
-            NetworkMgr:afterWifiAction()
-        end)
-    end)
 end
 
 --- What a phone sent. Returns whether it worked, and a message for the sender.
@@ -1146,9 +1252,10 @@ local function secretWord()
 end
 
 function RecipeScreen:receive()
-    NetworkMgr:runWhenConnected(function()
+    self:withWiFi(function(done)
         local host = receive.address()
         if not host then
+            done()
             say("This reader has no address on the WiFi yet. Try again in a moment.")
             return
         end
@@ -1169,6 +1276,7 @@ function RecipeScreen:receive()
                 return good, message
             end,
         }
+        done() -- from here on the receiver keeps WiFi on
         firewall("A")
         local ok, err = self.receiver:start()
         if not ok then
@@ -1192,10 +1300,7 @@ function RecipeScreen:showReceiver(count)
             .. (count > 0 and "\n\nReceived: " .. count or ""),
         title_align = "center",
         dismissable = false,
-        buttons = { { { text = "Stop receiving", callback = function()
-            self:stopReceiving()
-            NetworkMgr:afterWifiAction()
-        end } } },
+        buttons = { { { text = "Stop receiving", callback = function() self:stopReceiving() end } } },
     }
     local size = math.floor(math.min(Screen:getWidth(), Screen:getHeight()) * 0.5)
     dialog:addWidget(QRWidget:new{ text = address, width = size, height = size, not_focusable = true })
@@ -1205,10 +1310,7 @@ end
 
 -- Starts the quiet time again.
 function RecipeScreen:receiveLater()
-    self.receive_task = self.receive_task or function()
-        self:stopReceiving()
-        NetworkMgr:afterWifiAction()
-    end
+    self.receive_task = self.receive_task or function() self:stopReceiving() end
     UIManager:unschedule(self.receive_task)
     UIManager:scheduleIn(RECEIVE_SECONDS, self.receive_task)
 end
@@ -1225,6 +1327,7 @@ function RecipeScreen:stopReceiving()
         self.receiver_dialog = nil
     end
     self:keepAwake(self.viewer ~= nil)
+    self:releaseWiFi()
     self:refreshList()
 end
 

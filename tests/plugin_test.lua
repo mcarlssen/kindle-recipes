@@ -32,6 +32,7 @@ local function widget(kind)
     function W:addWidget(w) self.added = w end
     function W:onClose() return self:onCloseAllMenus() end
     function W:update() end
+    function W:setIcon(icon) self.icon = icon end
     return W
 end
 local drawn = {}
@@ -52,9 +53,10 @@ preload("ui/widget/textboxwidget", { PTF_HEADER = "", PTF_BOLD_START = "", PTF_B
 preload("ffi/blitbuffer", {})
 preload("ui/uimanager", UIManager)
 preload("ui/trapper", { wrap = function(_, f) f() end, info = function() return true end, clear = function() end })
-local wifi = { on = true, turned_on = 0, turned_off = 0 }
-preload("ui/network/manager", { runWhenConnected = function(_, f) f() end, afterWifiAction = function() end, isConnected = function() return wifi.on end,
-    restoreWifiAsync = function() wifi.turned_on = wifi.turned_on + 1 end, turnOffWifi = function() wifi.on, wifi.turned_off = false, wifi.turned_off + 1 end })
+local wifi = { on = false, turned_on = 0, turned_off = 0 } -- away: nothing to connect to
+preload("ui/network/manager", { isConnected = function() return wifi.on end, hasDefaultRoute = function() return not wifi.no_route end,
+    toggleWifiOn = function() wifi.on = true end, toggleWifiOff = function() wifi.on = false end,
+    restoreWifiAsync = function() wifi.on, wifi.turned_on = not wifi.away, wifi.turned_on + 1 end, turnOffWifi = function() wifi.on, wifi.turned_off = false, wifi.turned_off + 1 end })
 local run = os.execute
 -- The other process runs in place here. Its answer still goes through text, as it does over the real pipe.
 local pipe, killed
@@ -182,13 +184,16 @@ menu("Check for new recipes") tick() has(top().text, "did not accept the address
 mailFile("abcd efgh ijkl mnop")
 
 -- The list opens at once, and a check that nobody asked for shows nothing but its result.
-wifi.on = false
+wifi.away = true
 p:showList()
 has(shown[1].item_table[1].text, "Email a recipe link to slate@gmail.com")
-assert(#shown == 1 and wifi.turned_on == 1 and p.checking, "it waits for WiFi in the background")
+assert(#shown == 1 and wifi.turned_on > 0 and p.checking and p.wifi_icon.icon == "wifi.open.0", "it waits for WiFi in the background")
 tick() assert(p.checking and not p.checking.pid)
-wifi.on = true tick() tick()
-assert(not p.checking and wifi.turned_off == 1 and #shown == 1, "and turns WiFi off again")
+wifi.on, wifi.no_route = true, true tick() assert(p.checking and not p.checking.pid, "an address without a way out isn't WiFi yet")
+p.wifi_task() assert(p.wifi_icon.icon == "wifi.open.100")
+wifi.away, wifi.no_route = nil, nil tick() tick()
+assert(not p.checking and not wifi.on and #shown == 1, "and turns WiFi off again")
+p.wifi_task() assert(p.wifi_icon.icon == "wifi.open.0")
 -- Only headers were read, and each stranger with a confirmed address is asked about once.
 local function log() local f = io.open(dir .. "/imap.log") local s = f:read("*a") f:close() return s end
 assert(not log():find("PEEK[]", 1, true), "no mail was opened before its sender was accepted")
@@ -196,7 +201,6 @@ assert(net.request(site .. "/test/tracked") == "undefined", "no link was opened 
 table.sort(p.asks)
 assert(table.concat(p.asks, " ") == "ann@gmail.com bob@icloud.com eve@evil.example", table.concat(p.asks, " "))
 assert(next(p.items) == nil)
-wifi.on = true
 row("Accept recipes from eve@evil.example?").callback() press("No")
 row("Accept recipes from ann@gmail.com?").callback() has(top().title, "ann@gmail.com") press("Yes")
 for _ = 1, 3 do tick() end dismiss()
@@ -219,12 +223,27 @@ row("Router").callback() press("Remove")
 menu("Check for new recipes") tick() has(top().text, "No new recipes") dismiss()
 assert(not item("Salad"))
 for line in log():gmatch("[^\n]+") do assert(line == "LOGIN" or line == "LOGOUT" or line:match("^EXAMINE") or line == "UID SEARCH ALL" or line:match("^UID FETCH %d+ %(UID BODY%.PEEK%[") or line:match("^UID FETCH %d+ %(UID BODYSTRUCTURE%)$"), line) end
--- Checks that nobody asked for keep their distance, and a new one can be asked for. Sleep stops one that is running.
-p:onResume() assert(not p.checking)
-p.checked_at = 0 wifi.on = false p:onResume() assert(p.checking)
-p:onSuspend() assert(not p.checking and wifi.turned_off == 2)
-p.checked_at = 0 p:onResume() p.checking.since = 0 tick() assert(not p.checking and p.mail_problem == "There is no WiFi." and #shown == 1)
-wifi.on = true
+-- Each time the reader wakes: WiFi on, a look at the mail, WiFi off.
+local function wake() wifi.no_route = true p:onResume() wifi.no_route = nil end -- the check waits for the next tick
+for n = 1, 2 do wifi.turned_on = 0 p:onSuspend() wake() assert(wifi.turned_on == 1 and wifi.on and p.checking, n) tick() assert(not p.checking and not wifi.on and not p.mail_problem, n) end
+-- WiFi also goes off when the reader sleeps during a check, when there is no network, and when the mail doesn't work, after one more try.
+wake() assert(wifi.on) p:onSuspend() assert(not p.checking and not wifi.on)
+wifi.away, wifi.turned_on, wifi.turned_off = true, 0, 0 p:onResume() for _ = 1, 61 do tick() end
+assert(not p.checking and p.mail_problem == "There is no WiFi." and wifi.turned_on == 4 and wifi.turned_off == 1 and #shown == 1)
+local function again() local f = p.check_task UIManager:unschedule(f) f() tick() end
+wifi.away, mail.PORT = nil, 1 p:onResume() tick() assert(p.checking.again) again() assert(not p.checking and p.mail_problem and not wifi.on)
+p:onResume() tick() mail.PORT = 8993 again() assert(not p.checking and not p.mail_problem and not wifi.on)
+-- Turned on with the icon it stays on, until the icon is tapped again or the reader has slept.
+p.wifi_icon.callback() menu("Check for new recipes") tick() assert(wifi.on and not p.checking) dismiss()
+p.wifi_icon.callback() has(top().text, "Turn it off?") top().ok_callback() UIManager:close(top()) assert(not wifi.on and p.wifi_icon.icon == "wifi.open.0")
+p.wifi_icon.callback() p:onSuspend() assert(wifi.on) p:onResume() tick() assert(not wifi.on)
+-- What someone asks for turns WiFi on by itself, and off again. A check that runs at the same time doesn't cut it off.
+settings_menu("Test the connection") has(top().text, "Mail works") dismiss() assert(not wifi.on)
+wifi.away = true settings_menu("Test the connection") has(top().text, "Turning WiFi on") for _ = 1, 61 do tick() end has(top().text, "There is no WiFi") dismiss() assert(not p.wifi_busy)
+wifi.away = nil wake() assert(p.checking) p:online(function() p:stopCheck() assert(wifi.on, "still needed") end) assert(not wifi.on)
+-- With no mail set up, waking leaves WiFi alone.
+os.remove(dir .. "/recipe-mail.txt") wifi.turned_on, wifi.turned_off = 0, 0 p:onResume() p:onSuspend() assert(not p.checking and wifi.turned_on == 0 and wifi.turned_off == 0)
+mailFile("abcd efgh ijkl mnop") p:onResume() tick() assert(not p.checking)
 -- Keep it, and it stays. The senders can be changed later.
 row("Buffalo dip").callback() has(top().note, "From bob@icloud.com") press("Keep") press("Back")
 assert(item("Buffalo dip").confirmed and row("Buffalo dip").mandatory == nil)
@@ -282,7 +301,7 @@ assert(#a == 2 and a[1].model == "gemini-flash-latest:generateContent" and a[2].
 assert(row("Two pages").mandatory == "Photo, not read yet" and row("Card").mandatory == "Photo, not read yet")
 -- Then it works by itself, without anyone asking.
 gemini("Pie", "429", "Cake", "recitation", "recitation", "none")
-p.checked_at = 0 p:onResume() for _ = 1, 12 do tick() end
+p:onResume() for _ = 1, 12 do tick() end
 a = asked()
 assert(#a == 6 and a[1].json == "application/json" and a[1].prompt)
 local seen_two = false
@@ -533,7 +552,7 @@ change("main.lua", 'require("recipescreen_missing")') refuses("doesn't start on 
 os.remove(dir .. "/repo/main.lua") refuses("doesn't hold the whole add-on")
 change("main.lua", main)
 -- The daily look only tells. A tap installs.
-mailFile("abcd efgh ijkl mnop") data.update_looked = 0 p.checked_at = 0 p.senders = {} p:onResume() for _ = 1, 3 do tick() end
+mailFile("abcd efgh ijkl mnop") data.update_looked = 0 p.senders = {} p:onResume() for _ = 1, 3 do tick() end
 assert(content("/plugin/recipescreen_recipe.lua") == before) row("An update is ready. Tap to install it.").callback()
 has(restart, "The update is in place") assert(content("/plugin/recipescreen_recipe.lua") == new and content("/plugin/recipescreen_extra.lua") and content("/recipescreen-previous/recipescreen_recipe.lua") == before)
 assert(not pcall(row, "An update is ready. Tap to install it."))

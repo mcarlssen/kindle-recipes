@@ -7,7 +7,7 @@ local net = require("recipescreen_net")
 local photo = require("recipescreen_photo")
 local recipe = require("recipescreen_recipe")
 
-local M = { HOST = "imap.gmail.com", PORT = 993 }
+local M = { HOST = "imap.gmail.com", PORT = 993, REFUSED = "Gmail did not accept the address or the app password." }
 
 local MAX_PART = 256 * 1024 -- the text of a mail comes before its photos, so the start is enough
 local MAX_LINES = 5000
@@ -272,7 +272,7 @@ local function open(settings)
     if not ok then
         box.close()
         err = tostring(err)
-        socket.try(nil, (err:find("AUTH") or err:find("redential")) and "Gmail did not accept the address or the app password." or err)
+        socket.try(nil, (err:find("AUTH") or err:find("redential")) and M.REFUSED or err)
     end
     return box
 end

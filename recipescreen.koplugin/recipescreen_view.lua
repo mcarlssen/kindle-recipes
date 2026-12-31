@@ -1,4 +1,5 @@
 -- The screen that shows one recipe, as text or as the table of recipescreen_table.lua. The controls sit in the header.
+-- A table has the whole screen: its header shows over it after a tap at the top, and goes with a tap on the table.
 
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
@@ -7,11 +8,13 @@ local Device = require("device")
 local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
 local IconButton = require("ui/widget/iconbutton")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LineWidget = require("ui/widget/linewidget")
+local OverlapGroup = require("ui/widget/overlapgroup")
 local ScrollTextWidget = require("ui/widget/scrolltextwidget")
 local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
 local Size = require("ui/size")
@@ -34,16 +37,14 @@ function Boxes:paintTo(bb, x, y)
     for i, box in ipairs(self.boxes) do
         local left, top = x + box.x, y + box.y
         self[i]:paintTo(bb, left + self.pad, top + math.floor((box.h - self[i]:getSize().h) / 2))
-        if box.frame then
-            bb:paintRect(left, top, box.w, line, Blitbuffer.COLOR_BLACK)
-            bb:paintRect(left, top + box.h, box.w + line, line, Blitbuffer.COLOR_BLACK)
-            bb:paintRect(left, top, line, box.h, Blitbuffer.COLOR_BLACK)
-            bb:paintRect(left + box.w, top, line, box.h, Blitbuffer.COLOR_BLACK)
-        end
+        bb:paintRect(left, top, box.w, line, Blitbuffer.COLOR_BLACK)
+        bb:paintRect(left, top + box.h, box.w + line, line, Blitbuffer.COLOR_BLACK)
+        bb:paintRect(left, top, line, box.h, Blitbuffer.COLOR_BLACK)
+        bb:paintRect(left + box.w, top, line, box.h, Blitbuffer.COLOR_BLACK)
     end
 end
 
--- Takes title, status, note, favorite, as_table, bar (rows of buttons, or nil), and what to call:
+-- Takes title, status, note, favorite, as_table, header_shown (for a table), bar (rows of buttons, or nil), and what to call:
 -- onBack, onFavorite, onSwitch, onMenu(button) and onStatus(button). The recipe comes as text, or as recipe, scale and units.
 local View = InputContainer:extend{ covers_fullscreen = true }
 
@@ -54,11 +55,37 @@ function View:init()
 
     local header = self:header(width)
     local bar = self.bar and ButtonTable:new{ width = width, buttons = self.bar, zero_sep = true, show_parent = self }
-    local room = height - header:getSize().h - (bar and bar:getSize().h or 0)
-    self[1] = FrameContainer:new{
-        padding = 0, margin = 0, bordersize = 0, background = Blitbuffer.COLOR_WHITE,
-        VerticalGroup:new{ align = "left", header, self.as_table and self:table(width, room) or self:lines(width, room), bar },
-    }
+    local function sheet(parts)
+        parts.align = "left"
+        return FrameContainer:new{ padding = 0, margin = 0, bordersize = 0, background = Blitbuffer.COLOR_WHITE, VerticalGroup:new(parts) }
+    end
+    if not self.as_table then
+        self[1] = sheet{ header, self:lines(width, height - header:getSize().h - (bar and bar:getSize().h or 0)), bar }
+        return
+    end
+    self.top = header:getSize().h
+    local margin = Size.padding.large
+    local parts = { header, VerticalSpan:new{ width = margin }, HorizontalGroup:new{
+        HorizontalSpan:new{ width = margin },
+        TextBoxWidget:new{ text = self.note .. NOTE, face = Font:getFace("xx_smallinfofont"), width = width - 2 * margin },
+    }, VerticalSpan:new{ width = margin } }
+    if bar then parts[#parts + 1] = bar end
+    parts[#parts + 1] = LineWidget:new{ dimen = Geom:new{ w = width, h = Size.line.thick }, background = Blitbuffer.COLOR_BLACK }
+    self.header_sheet = sheet(parts)
+    self[1] = OverlapGroup:new{ dimen = self.dimen:copy(), sheet{ self:table(width, height) }, self.header_shown and self.header_sheet or nil }
+    if Device:isTouchDevice() then self.ges_events.Tap = { GestureRange:new{ ges = "tap", range = self.dimen } } end
+end
+
+-- Buttons in the header get their taps before this does.
+function View:onTap(_, ges)
+    if ges.pos.y >= (self.header_shown and self.header_sheet:getSize().h or self.top) then
+        if not self.header_shown then return true end
+        self.header_shown, self[1][2] = false, nil
+    elseif not self.header_shown then
+        self.header_shown, self[1][2] = true, self.header_sheet
+    end
+    UIManager:setDirty(self, function() return "ui", self.header_sheet.dimen end)
+    return true
 end
 
 function View:header(width)
@@ -113,13 +140,10 @@ function View:table(width, height)
     end
     local margin = Size.padding.large
     local inner = width - 2 * margin - ScrollableContainer:getScrollbarWidth()
-    local note = self.note .. NOTE
-    local top = measure(note, inner)
     local columns = math.max(3, math.floor(inner * 0.62 / Screen:scaleBySize(100)))
     local boxes, tall = layout(self.recipe, self.scale, self.units, inner, columns, measure)
-    for _, box in ipairs(boxes) do box.x, box.y, box.frame = box.x + margin, box.y + top, true end
-    table.insert(boxes, 1, { x = margin, y = 0, w = inner, h = top, text = note })
-    local body = Boxes:new{ boxes = boxes, pad = pad, dimen = Geom:new{ w = inner + 2 * margin, h = top + tall + margin } }
+    for _, box in ipairs(boxes) do box.x, box.y = box.x + margin, box.y + margin end
+    local body = Boxes:new{ boxes = boxes, pad = pad, dimen = Geom:new{ w = inner + 2 * margin, h = tall + 2 * margin } }
     for i, box in ipairs(boxes) do body[i] = text(box.text, box.w) end
     self.cropping_widget = ScrollableContainer:new{ dimen = Geom:new{ w = width, h = height }, show_parent = self, body }
     return self.cropping_widget

@@ -13,7 +13,8 @@ Wake the Kindle and tap a recipe. The first time, press Keep or Remove.
 Tap the line under the name to change the amounts, or to switch to metric or grams.
 The star makes it a favorite. The icon beside it shows the recipe the way cookingforengineers.com does, with the screen turned:
 ingredients on the left, and each step a box to the right that spans what it works on.
-The boxes are worked out from the words of the steps, so they can be wrong. Tap the icon again to go back to the text.
+The boxes are worked out from the words of the steps, so they can be wrong. The table has the whole screen: tap the top of it for
+the name, the icons and the menu, and tap the table to hide them. Tap the icon again to go back to the text.
 The menu at the top right has labels, renaming, editing, brightness and removing. For a table it can also turn the screen the other way.
 A page with no recipe data, like a blog post, is read from its text. Check such a recipe against the page.
 The first mail from a new address asks once whether to accept recipes from it.
@@ -63,8 +64,10 @@ The version before it stays in koreader/recipescreen-previous. Settings has a bu
 If Recipes is missing after an update, copy that folder over USB to koreader/plugins/recipescreen.koplugin.
 
 HOW IT CHECKS
-It looks for mail when the recipe list opens and when the Kindle wakes, at most every 5 minutes.
-It turns WiFi on for that, and off again. The list opens at once and never waits.
+It looks for mail when the recipe list opens and each time the Kindle wakes: WiFi goes on, the mail is read, and WiFi goes off.
+Updates and links also turn WiFi on by themselves, and off again. The list opens at once and never waits.
+The WiFi icon at the top right is black when connected, and gray when not. Tap it to turn WiFi on yourself.
+It then stays on until you tap it again, or until the Kindle sleeps.
 "Check for new recipes" in the menu does it right away.
 
 THE APP PASSWORD
